@@ -90,7 +90,7 @@ class EntwurfErgebnis(BaseModel):
     vorlage_id: int
     vorlage_bezeichnung: str
     rechnung_id: int
-    rechnungsnummer: str
+    rechnungsnummer: str | None  # Issue #465: Entwurf ohne Nummer
     preisaenderungen: list[Preisaenderung]
 
 
@@ -263,7 +263,7 @@ def _erstelle_entwurf(vorlage: Rechnungsvorlage, db: Session) -> tuple[int, str,
     # einer der (ggf. vergangenen) Periodentermine - die erscheinen stattdessen je Position als
     # Periodenhinweis, sobald mehrere Perioden gebündelt werden.
     rechnungsdatum = heute
-    rechnungsnummer = _naechste_rechnungsnr(rechnungsdatum, db)
+    rechnungsnummer = None  # Issue #465/#551: Nummer (ggf. eigener Kreis) erst beim Finalisieren
 
     rechnung = Rechnung(
         typ="ausgang",
@@ -346,6 +346,12 @@ def _erstelle_entwurf(vorlage: Rechnungsvorlage, db: Session) -> tuple[int, str,
     rechnung.netto_gesamt = netto_sum.quantize(Q, ROUND_HALF_UP)
     rechnung.ust_gesamt = ust_sum.quantize(Q, ROUND_HALF_UP)
     rechnung.brutto_gesamt = (rechnung.netto_gesamt + rechnung.ust_gesamt).quantize(Q, ROUND_HALF_UP)
+    # Issue #492: steuerfrei nach § 4 UStG, wenn Befreiungsgrund in den Stammdaten und alle
+    # erzeugten Positionen 0 % tragen (gleiche Regel wie bei Umwandlungen)
+    from .rechnungen import steuerfrei_4_vorgabe
+    db.flush()
+    db.refresh(rechnung)
+    rechnung.steuerfrei_4 = steuerfrei_4_vorgabe(db, False, rechnung.positionen)
     db.commit()
     db.refresh(rechnung)
     return rechnung.id, rechnungsnummer, preisaenderungen

@@ -1,9 +1,10 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { berechneAnlageG, getAnlageGPdfUrl, getUnternehmen, isTauri, openInPdfWindow, openUrl, type AnlageGErgebnis } from '../../api/client'
+import { berechneAnlageG, getAnlageGPdfUrl, getUnternehmen, openUrl, type AnlageGErgebnis } from '../../api/client'
 import { useMxAuto } from '../../hooks/useAnsicht'
 import { ExportButtons } from '../../components/ExportButtons'
 import { formatWirtschaftsjahrLabel } from '../../utils/wirtschaftsjahr'
+import { useBuchungsjahre } from '../../hooks/useBuchungsjahre'
 
 function euroFmt(v: string | number): string {
   const n = typeof v === 'string' ? parseFloat(v) : v
@@ -67,7 +68,7 @@ export function AnlageGPage() {
   const mxAuto = useMxAuto()
   const now = new Date()
   const [jahr, setJahr] = useState(now.getFullYear() - (now.getMonth() < 3 ? 1 : 0))
-  const jahre = Array.from({ length: 6 }, (_, i) => now.getFullYear() - i)
+  const jahre = useBuchungsjahre()  // Issue #589: nur Jahre mit Buchungen + aktuelles
   const { data: unternehmen } = useQuery({ queryKey: ['unternehmen'], queryFn: getUnternehmen })
   const [messbetragInput, setMessbetragInput] = useState('')
   const [hebesatzInput, setHebesatzInput] = useState('')
@@ -98,17 +99,9 @@ export function AnlageGPage() {
   async function handlePdf() {
     setPdfFehler(null)
     try {
-      const url = await getAnlageGPdfUrl(jahr, messbetrag, hebesatz)
-      if (isTauri()) {
-        const resp = await fetch(url)
-        if (!resp.ok) throw new Error(`PDF-Fehler: ${resp.status}`)
-        const blob = await resp.blob()
-        const blobUrl = URL.createObjectURL(blob)
-        await openInPdfWindow(blobUrl, `Anlage G ${jahr}`)
-        setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000)
-      } else {
-        await openUrl(url)
-      }
+      // Direkt über die URL wie Anlage S/EÜR – eine blob:-URL zeigt in einem eigenen
+      // Fenster unter Linux (WebKitGTK) nur eine weiße Seite (vgl. Issue #371).
+      await openUrl(await getAnlageGPdfUrl(jahr, messbetrag, hebesatz))
     }
     catch (e: any) { setPdfFehler(e?.message ?? 'PDF-Export fehlgeschlagen') }
   }

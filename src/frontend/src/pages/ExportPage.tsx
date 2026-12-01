@@ -9,9 +9,9 @@ import {
   getUnternehmen,
   updateUnternehmen,
 } from '../api/client'
+import { useBuchungsjahre } from '../hooks/useBuchungsjahre'
 
 const AKTUELLES_JAHR = new Date().getFullYear()
-const JAHRE = Array.from({ length: 5 }, (_, i) => AKTUELLES_JAHR - i)
 
 type Zeitraum = 'q1' | 'q2' | 'q3' | 'q4' | 'h1' | 'h2' | 'jahr' | 'custom'
 type Tab = 'gobd' | 'datev' | 'csv'
@@ -40,6 +40,7 @@ function ZeitraumAuswahl({
   bisCustom: string; setBisCustom: (v: string) => void
   accent: string
 }) {
+  const jahre = useBuchungsjahre()  // Issue #589
   const sel = `border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 ${accent} bg-white dark:bg-slate-700 dark:border-slate-600 dark:text-slate-100`
   const inp = `border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white dark:bg-slate-700 dark:border-slate-600 dark:text-slate-100 focus:outline-none focus:ring-2 ${accent}`
   return (
@@ -47,7 +48,7 @@ function ZeitraumAuswahl({
       <div className="space-y-1">
         <label className="text-sm font-medium text-slate-700 dark:text-slate-200">Jahr</label>
         <select value={jahr} onChange={(e) => setJahr(Number(e.target.value))} className={sel}>
-          {JAHRE.map((j) => <option key={j} value={j}>{j}</option>)}
+          {jahre.map((j) => <option key={j} value={j}>{j}</option>)}
         </select>
       </div>
       <div className="space-y-1">
@@ -99,6 +100,7 @@ function Fehler({ text }: { text: string }) {
 
 export function ExportPage() {
   const mxAuto = useMxAuto()
+  const jahre = useBuchungsjahre()  // Issue #589
   const [aktTab, setAktTab] = useState<Tab>('gobd')
 
   // GoBD
@@ -114,7 +116,7 @@ export function ExportPage() {
   const [datevBis, setDatevBis] = useState('')
   const [datevLaedt, setDatevLaedt] = useState(false)
   const [datevMitBelegen, setDatevMitBelegen] = useState(true)
-  const [datevErgebnis, setDatevErgebnis] = useState<{ filename: string; eintraege: number; uebersprungen: number; leer_konto: number; belege: number | null } | null>(null)
+  const [datevErgebnis, setDatevErgebnis] = useState<Awaited<ReturnType<typeof downloadDatevBuchungsstapel>> | null>(null)
   const [datevFehler, setDatevFehler] = useState<string | null>(null)
   const [konfigOffen, setKonfigOffen] = useState(false)
   const [konfigGespeichert, setKonfigGespeichert] = useState(false)
@@ -172,7 +174,7 @@ export function ExportPage() {
   async function handleGobd() {
     setGobdLaedt(true); setGobdErfolg(null); setGobdFehler(null)
     try { setGobdErfolg(await downloadGobdExport(gobdJahr)) }
-    catch (e: any) { setGobdFehler(e?.message ?? 'Unbekannter Fehler') }
+    catch (e) { setGobdFehler(e instanceof Error ? e.message : 'Unbekannter Fehler') }
     finally { setGobdLaedt(false) }
   }
 
@@ -192,7 +194,7 @@ export function ExportPage() {
     const [von, bis] = zeitraumZuDaten(datevZeitraum, datevJahr, datevVon, datevBis)
     if (!von || !bis) { setDatevFehler('Bitte Von- und Bis-Datum angeben'); setDatevLaedt(false); return }
     try { setDatevErgebnis(await downloadDatevBuchungsstapel(von, bis, datevMitBelegen)) }
-    catch (e: any) { setDatevFehler(e?.message ?? 'Unbekannter Fehler') }
+    catch (e) { setDatevFehler(e instanceof Error ? e.message : 'Unbekannter Fehler') }
     finally { setDatevLaedt(false) }
   }
 
@@ -201,7 +203,7 @@ export function ExportPage() {
     const [von, bis] = zeitraumZuDaten(csvZeitraum, csvJahr, csvVon, csvBis)
     if (!von || !bis) { setCsvFehler('Bitte Von- und Bis-Datum angeben'); setCsvLaedt(false); return }
     try { setCsvErgebnis(await downloadBuchhalterCsv(von, bis)) }
-    catch (e: any) { setCsvFehler(e?.message ?? 'Unbekannter Fehler') }
+    catch (e) { setCsvFehler(e instanceof Error ? e.message : 'Unbekannter Fehler') }
     finally { setCsvLaedt(false) }
   }
 
@@ -259,7 +261,7 @@ export function ExportPage() {
                 <label className="text-sm font-medium text-slate-700 dark:text-slate-200">Wirtschaftsjahr</label>
                 <select value={gobdJahr} onChange={(e) => setGobdJahr(Number(e.target.value))}
                   className="border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 bg-white dark:bg-slate-700 dark:border-slate-600 dark:text-slate-100">
-                  {JAHRE.map((j) => <option key={j} value={j}>{j}</option>)}
+                  {jahre.map((j) => <option key={j} value={j}>{j}</option>)}
                 </select>
               </div>
               <button onClick={handleGobd} disabled={gobdLaedt}
@@ -356,6 +358,24 @@ export function ExportPage() {
                     </span>
                   )}
                 </p>
+                {datevErgebnis.verrechnung > 0 && (
+                  <p role="alert" className="mt-2 text-xs text-red-700 dark:text-red-300">
+                    Davon {datevErgebnis.verrechnung} Guthaben-Verrechnung{datevErgebnis.verrechnung !== 1 ? 'en' : ''}:
+                    Diese Buchungen enthalten Aufwand bzw. Erlös samt Steuer, haben aber noch kein Gegenkonto und
+                    fehlen deshalb im Export. Bitte deinem Steuerbüro melden
+                    {datevErgebnis.verrechnung_belege.length > 0 && <> (Belegnummern: {datevErgebnis.verrechnung_belege.join(', ')}
+                      {datevErgebnis.verrechnung > datevErgebnis.verrechnung_belege.length && ' …'})</>}.
+                  </p>
+                )}
+                {datevErgebnis.geldtransit_kollision > 0 && (
+                  <p role="alert" className="mt-2 text-xs text-amber-700 dark:text-amber-300">
+                    {datevErgebnis.geldtransit_kollision} Zahlung{datevErgebnis.geldtransit_kollision !== 1 ? 'en' : ''} (meist
+                    PayPal) {datevErgebnis.geldtransit_kollision !== 1 ? 'liegen' : 'liegt'} im Export auf dem Konto für
+                    Geldtransit und {datevErgebnis.geldtransit_kollision !== 1 ? 'vermischen' : 'vermischt'} sich dort mit
+                    Umbuchungen. Gib dem Konto unter Einstellungen → Konten eine eigene DATEV-Nummer, dort steht ein
+                    Vorschlag zum Übernehmen.
+                  </p>
+                )}
                 <p className="mt-0.5 text-xs opacity-70">Datei gespeichert im Downloads-Ordner</p>
               </Erfolg>
             )}

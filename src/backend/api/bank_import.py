@@ -25,6 +25,7 @@ from utils.bank_csv_parser import (
     decode_csv_text,
     detect_delimiter,
     detect_encoding,
+    extract_eigene_email,
     extract_konto_iban,
     extract_konto_iban_camt,
     extract_xml_from_zip,
@@ -37,11 +38,12 @@ from utils.bank_csv_parser import (
 )
 from utils.signatur import signatur_journaleintrag
 from utils.mahngebuehr_verrechnung import verrechne_mahngebuehren
+from utils.zm_meldezeitraum import hinweis_freie_ig_buchung
 from .journal import _felder_aus_data, _naechste_belegnr
 from .rechnungen import (
     _aktualisiere_zahlungsstatus, _ausgangs_buchungsgruppen, _berechne_vorsteuer, _erloes_kategorie,
     _erstelle_skonto_eintrag, _kette_gruppe_id, _klassifiziere_sonderfall, _partner_name, _ust_konto,
-    _verteile_nach_satz,
+    _satz_ratios_je_satz, _verteile_nach_satz, ausgangs_positionskategorien_aktiv,
 )
 from .schemas import JournalEintragCreate
 
@@ -73,6 +75,8 @@ class VorschauResponse(BaseModel):
     encoding: str
     konto_iban: Optional[str] = None          # aus CSV-Header extrahierte eigene IBAN
     erkanntes_konto_id: Optional[int] = None  # passendes Konto im System (None = nicht gefunden)
+    erkannte_email: Optional[str] = None      # eigene Adresse, wenn der Export keine IBAN trägt
+    email_konto_ids: list[int] = []           # Zahlungsdienstleister mit dieser Kennung
     transaktionen: list[TransaktionVorschau]
 
 
@@ -137,6 +141,7 @@ class BankTransaktionResponse(BaseModel):
     forderung_id: Optional[int] = None
     dedupe_hash: Optional[str] = None
     rechnung_info: Optional[RechnungKurzinfo] = None
+    hinweis: Optional[str] = None  # nur in der Antwort auf das Buchen (Issue #497)
 
     model_config = {"from_attributes": True}
 
@@ -149,10 +154,19 @@ class BankTransaktionenListResponse(BaseModel):
 class BuchungsRequest(BaseModel):
     rechnung_id: Optional[int] = None
     betrag_zu_buchen: Optional[Decimal] = None
+    # Issue #502: Rest einer Abbuchung über den offenen Rechnungsbetrag hinaus ist privater
+    # Anteil (Mischkonto-Beleg, private Artikel auf dem Bon) statt Lieferantenguthaben
+    rest_privat: bool = False
+    # Issue #546: Kategorie für Eingangsrechnungen ohne Positions-/Hauptkategorie (vor dem
+    # Kategorie-Stichtag finalisiert) - wie im Dialog „Zahlung buchen“, wird als Hauptkategorie
+    # an die Rechnung zurückgeschrieben
+    kategorie_id: Optional[int] = None
 
 
 class AbgleichVorschlag(BaseModel):
     rechnung_id: int
+    typ: str = "eingang"
+    dokument_typ: str = "Rechnung"
     rechnungsnummer: str
     externe_belegnr: Optional[str] = None
     partner: str
@@ -179,6 +193,7 @@ class AutoBuchenResult(BaseModel):
     import_id: Optional[int] = None
     forderungen: int
     fehler: int
+    hinweis: Optional[str] = None  # Issue #497: mind. eine freie Buchung auf ig. Lieferung ab Stichtag
 
 
 # ---------------------------------------------------------------------------
@@ -376,7 +391,7 @@ def _match_kundenguthaben(
             if rechnung and rechnung.kunde_id:
                 kunde = db.query(Kunde).filter(Kunde.id == rechnung.kunde_id).first()
                 if kunde:
-                    kunde_name = (kunde.firma or f"{kunde.vorname or ''} {kunde.nachname or ''}").strip()
+                    kunde_name = (kunde.firmenname or f"{kunde.vorname or ''} {kunde.nachname or ''}").strip()
                     if _name_match(kunde_name, tx.partner_name):
                         return f
 
@@ -420,7 +435,7 @@ def _match_lieferantenguthaben(
             if rechnung and rechnung.lieferant_id:
                 lieferant = db.query(Lieferant).filter(Lieferant.id == rechnung.lieferant_id).first()
                 if lieferant:
-                    lieferant_name = (lieferant.firma or f"{lieferant.vorname or ''} {lieferant.nachname or ''}").strip()
+                    lieferant_name = (lieferant.firmenname or f"{lieferant.vorname or ''} {lieferant.nachname or ''}").strip()
                     if _name_match(lieferant_name, tx.partner_name):
                         return f
 
@@ -430,14 +445,31 @@ def _match_lieferantenguthaben(
     return None
 
 
+def _eingangs_kategorie_id(rechnung: Rechnung) -> Optional[int]:
+    """Kategorie für die Zahlung einer Eingangsrechnung: die Kategorie mit dem größten
+    Bruttoanteil der Positionen, Positionen ohne eigene Kategorie zählen mit der Hauptkategorie
+    der Rechnung (Issue #546 - bisher wurde rechnung.kategorie_id hier gar nicht beachtet)."""
+    kat_gruppen: dict[int, Decimal] = {}
+    for pos in rechnung.positionen:
+        k = pos.kategorie_id or rechnung.kategorie_id
+        if k is not None:
+            kat_gruppen[k] = kat_gruppen.get(k, Decimal("0")) + abs(pos.brutto)
+    if kat_gruppen:
+        return max(kat_gruppen, key=lambda k: kat_gruppen[k])
+    return rechnung.kategorie_id
+
+
 def _buche_pfad_a(
     db: Session,
     tx: BankTransaktion,
     rechnung: Rechnung,
     betrag_zu_buchen: Optional[Decimal] = None,
     unternehmen: Optional[Unternehmen] = None,
+    rest_privat: bool = False,
+    kategorie_id: Optional[int] = None,
 ) -> tuple[Journaleintrag, Optional[Forderung]]:
-    """Bucht Transaktion gegen Rechnung. Bei Überzahlung: Split + Forderung (Lieferanten-/Kundenguthaben)."""
+    """Bucht Transaktion gegen Rechnung. Bei Überzahlung: Split + Forderung (Lieferanten-/Kundenguthaben),
+    bei rest_privat (nur Eingangsrechnung) statt des Lieferantenguthabens eine Privatentnahme."""
     if unternehmen is None:
         unternehmen = db.query(Unternehmen).first()
 
@@ -474,7 +506,7 @@ def _buche_pfad_a(
         (
             satz_ratios, ust_satz_dom, hat_gemischte_25a, gruppen_keys,
             gruppen_kategorie, gruppen_marge, gruppen_brutto_mixed,
-        ) = _ausgangs_buchungsgruppen(db, rechnung, ist_ku)
+        ) = _ausgangs_buchungsgruppen(db, rechnung, ist_ku, nach_offenem=True)
         if not hat_gemischte_25a:
             kat_id, kat = _erloes_kategorie(db, rechnung)
     elif rechnung.positionen:
@@ -484,14 +516,21 @@ def _buche_pfad_a(
         # in einen einzigen 0%-Topf ohne Kategorie fallen statt die echten Rechnungspositionen
         # zu spiegeln.
         gruppen_brutto: dict[int, Decimal] = {}
-        kat_gruppen: dict[int | None, Decimal] = {}
         for pos in rechnung.positionen:
             s = int(pos.ust_satz_25a if pos.differenzbesteuerung and pos.ust_satz_25a else pos.ust_satz)
             gruppen_brutto[s] = gruppen_brutto.get(s, Decimal("0")) + pos.brutto
-            kat_gruppen[pos.kategorie_id] = kat_gruppen.get(pos.kategorie_id, Decimal("0")) + pos.brutto
-        kat_id = max(kat_gruppen, key=lambda k: kat_gruppen[k] if k is not None else Decimal("0"))
         gesamt_pos_brutto = sum(gruppen_brutto.values())
         satz_ratios = [(s, gruppen_brutto[s] / gesamt_pos_brutto) for s in sorted(gruppen_brutto)]
+
+    if art == "Ausgabe":
+        kat_id = _eingangs_kategorie_id(rechnung)
+        if kat_id is None and kategorie_id is not None:
+            # Issue #546: vom Nutzer im Abgleich gewählt - wie zahlung_bar_erstellen() als
+            # Hauptkategorie an die Rechnung zurückschreiben (Folgezahlungen finden sie dann)
+            if not db.query(Kategorie).filter(Kategorie.id == kategorie_id).first():
+                raise HTTPException(status_code=404, detail="Kategorie nicht gefunden.")
+            kat_id = kategorie_id
+            rechnung.kategorie_id = kat_id
         kat = db.query(Kategorie).filter(Kategorie.id == kat_id).first() if kat_id else None
 
     # Kategorie ist bei Eingangsrechnungen Pflicht - sonst bucht der Bank-Import klaglos
@@ -528,6 +567,9 @@ def _buche_pfad_a(
 
     eintrag = None
     for i, (g_satz, g_betrag, g_ust_skr03, g_ust_skr04) in enumerate(ust_gruppen):
+        # Issue #567-Folgefund: keine 0-€-Buchung für eine bereits voll bezahlte Kategorie
+        if g_betrag == 0 and len(ust_gruppen) > 1:
+            continue
         if hat_gemischte_25a and i < len(gruppen_keys):
             key = gruppen_keys[i]
             g_kat_id, g_kat_obj = gruppen_kategorie.get(key, (kat_id, kat))
@@ -613,7 +655,7 @@ def _buche_pfad_a(
         )
         e.signatur = signatur_journaleintrag(e)
         db.add(e)
-        if i == 0:
+        if eintrag is None:
             eintrag = e
     db.flush()
 
@@ -624,7 +666,10 @@ def _buche_pfad_a(
         skonto_ziel = _skonto_zielbetrag(rechnung, tx.datum)
         if skonto_ziel is not None and abs(skonto_ziel - betrag_zu_buchen) <= Decimal("0.02"):
             skonto_betrag = differenz.quantize(Decimal("0.01"), ROUND_HALF_UP)
-            skonto_gruppen = _verteile_nach_satz(skonto_betrag, satz_ratios, art)
+            skonto_ratios = (  # Issue #567: Kategorie-Gruppen gleichen Satzes zusammenfassen
+                _satz_ratios_je_satz(satz_ratios) if ausgangs_positionskategorien_aktiv(rechnung) else satz_ratios
+            )
+            skonto_gruppen = _verteile_nach_satz(skonto_betrag, skonto_ratios, art)
             _erstelle_skonto_eintrag(db, rechnung, rechnung.id, tx.datum, skonto_gruppen,
                                      steuerbefreiung_grund, art)
             db.flush()
@@ -644,7 +689,9 @@ def _buche_pfad_a(
 
     # Guthaben bei Überzahlung: Lieferantenguthaben (Eingang) oder Kundenguthaben (Ausgang)
     forderung = None
-    if surplus > Decimal("0.02"):
+    if surplus > Decimal("0.02") and rest_privat and rechnung.typ == "eingang" and not ist_gutschrift:
+        _buche_privatanteil(db, tx, rechnung, surplus)
+    elif surplus > Decimal("0.02"):
         if rechnung.typ == "eingang":
             forderung = Forderung(
                 typ="lieferantenguthaben",
@@ -669,6 +716,47 @@ def _buche_pfad_a(
         db.flush()
 
     return eintrag, forderung
+
+
+def _privatentnahme_kategorie(db: Session) -> Optional[Kategorie]:
+    """Standardkategorie „Privatentnahme“, sonst eine andere Entnahme-Kategorie (Privat, EÜR-Zeile 106)."""
+    kat = db.query(Kategorie).filter(Kategorie.name == "Privatentnahme", Kategorie.kontenart == "Privat").first()
+    if kat:
+        return kat
+    return (
+        db.query(Kategorie)
+        .filter(Kategorie.kontenart == "Privat", Kategorie.euer_zeile == 106)
+        .order_by(Kategorie.id)
+        .first()
+    )
+
+
+def _buche_privatanteil(db: Session, tx: BankTransaktion, rechnung: Rechnung, betrag: Decimal) -> Journaleintrag:
+    """Privater Anteil einer Abbuchung als Privatentnahme vom Bankkonto der Transaktion (Issue #502).
+
+    Bewusst ohne rechnung_id: _aktualisiere_zahlungsstatus() summiert alle verknüpften Einträge,
+    die Entnahme würde sonst als Zahlung auf die Rechnung zählen."""
+    kat = _privatentnahme_kategorie(db)
+    if not kat:
+        raise HTTPException(status_code=422, detail="Kategorie „Privatentnahme“ nicht gefunden.")
+    journal_data = JournalEintragCreate(
+        datum=tx.datum,
+        beschreibung=f"Privatanteil zu Zahlung {rechnung.rechnungsnummer}: {_partner_name(rechnung)}"[:255],
+        kategorie_id=kat.id,
+        zahlungsart="Bank",
+        art="Ausgabe",
+        brutto_betrag=betrag,
+        ust_satz=Decimal("0"),
+        vorsteuerabzug=False,
+    )
+    felder = _felder_aus_data(journal_data, db)
+    eintrag = Journaleintrag(
+        belegnr=_naechste_belegnr(db, tx.datum), konto_id=tx.konto_id, immutable=False, **felder,
+    )
+    eintrag.signatur = signatur_journaleintrag(eintrag)
+    db.add(eintrag)
+    db.flush()
+    return eintrag
 
 
 def _buche_pfad_b(db: Session, tx: BankTransaktion) -> Journaleintrag:
@@ -717,13 +805,33 @@ def _enriche_tx(tx: BankTransaktion, rechnungen_map: dict, journale_map: dict) -
 # Endpoints
 # ---------------------------------------------------------------------------
 
+def _konten_mit_kennung(db: Session, email: str) -> list[int]:
+    """Aktive Zahlungsdienstleister, deren Kennung exakt der Adresse entspricht.
+
+    Bankkonten bleiben außen vor – die haben eine IBAN. Vergleich ohne Großschreibung
+    und ohne Leerzeichen am Rand. Privatkonten sind für den Import nicht wählbar.
+    """
+    ziel = email.strip().lower()
+    konten = (
+        db.query(Konto)
+        .filter(
+            Konto.aktiv == True,
+            Konto.kontoart == "zahlungsdienstleister",
+            Konto.kontotyp != "privat",
+        )
+        .order_by(Konto.id)
+        .all()
+    )
+    return [k.id for k in konten if (k.kennung or "").strip().lower() == ziel]
+
+
 def _vorschau_fuer_bytes(
     raw: bytes,
     konto_id: Optional[int],
     template_id: Optional[str],
     db: Session,
 ) -> "VorschauResponse":
-    """Gemeinsame Logik für /vorschau und /vorschau-pfad."""
+    """Vorschau-Logik für hochgeladene Bytes (Upload über /vorschau)."""
 
     # -----------------------------------------------------------------------
     # ZIP-Extraktion: CAMT-Export der Sparkasse kommt als ZIP mit mehreren XMLs
@@ -842,9 +950,12 @@ def _vorschau_fuer_bytes(
             detail="Kein passendes Template gefunden. Bitte Template manuell auswählen.",
         )
 
-    # IBAN aus CSV-Header extrahieren und Konto im System suchen
+    # IBAN aus CSV-Header extrahieren und Konto im System suchen.
+    # Fehlt die IBAN (PayPal), gilt die eigene E-Mail gegen die Kennung der Zahlungsdienstleister.
     konto_iban = extract_konto_iban(raw, template)
     erkanntes_konto_id = konto_id  # übernehmen falls manuell übergeben
+    erkannte_email: Optional[str] = None
+    email_konto_ids: list[int] = []
 
     if konto_iban and konto_id is None:
         konto = db.query(Konto).filter(
@@ -853,6 +964,14 @@ def _vorschau_fuer_bytes(
         ).first()
         if konto:
             erkanntes_konto_id = konto.id
+    elif konto_id is None:
+        erkannte_email = extract_eigene_email(raw)
+        if erkannte_email:
+            email_konto_ids = _konten_mit_kennung(db, erkannte_email)
+            if len(email_konto_ids) == 1:
+                erkanntes_konto_id = email_konto_ids[0]
+            elif not email_konto_ids:
+                erkannte_email = None
 
     transaktionen, enc = parse_csv_mit_template(raw, template)
     hashes = _vorhandene_hashes(db, erkanntes_konto_id) if erkanntes_konto_id else set()
@@ -881,6 +1000,8 @@ def _vorschau_fuer_bytes(
         encoding=enc,
         konto_iban=konto_iban,
         erkanntes_konto_id=erkanntes_konto_id,
+        erkannte_email=erkannte_email,
+        email_konto_ids=email_konto_ids,
         transaktionen=result,
     )
 
@@ -896,25 +1017,6 @@ async def vorschau_import(
         raise HTTPException(status_code=404, detail="Konto nicht gefunden.")
     raw = await datei.read()
     return _vorschau_fuer_bytes(raw, konto_id, template_id, db)
-
-
-class VorschauPfadRequest(BaseModel):
-    pfad: str
-    konto_id: Optional[int] = None
-    template_id: Optional[str] = None
-
-
-@router.post("/vorschau-pfad", response_model=VorschauResponse)
-def vorschau_import_pfad(body: VorschauPfadRequest, db: Session = Depends(get_db)):
-    """Wie /vorschau, aber liest die Datei vom lokalen Pfad (Tauri Drag-&-Drop)."""
-    from pathlib import Path as _Path
-    pfad = _Path(body.pfad)
-    if not pfad.exists() or not pfad.is_file():
-        raise HTTPException(status_code=400, detail="Datei nicht gefunden")
-    if body.konto_id is not None and not db.query(Konto).filter(Konto.id == body.konto_id).first():
-        raise HTTPException(status_code=404, detail="Konto nicht gefunden.")
-    raw = pfad.read_bytes()
-    return _vorschau_fuer_bytes(raw, body.konto_id, body.template_id, db)
 
 
 @router.post("/importieren", response_model=ImportiereResponse, status_code=201)
@@ -1004,6 +1106,7 @@ def auto_buchen(konto_id: int, import_id: Optional[int] = None, db: Session = De
 
     unternehmen = db.query(Unternehmen).first()
     gebucht = offen = forderungen = fehler = 0
+    hinweis = None
 
     for tx in pending:
         try:
@@ -1048,7 +1151,18 @@ def auto_buchen(konto_id: int, import_id: Optional[int] = None, db: Session = De
                 tx.id, tx.betrag, len(score3_treffer),
             )
 
-            if len(score3_treffer) == 1:
+            # Issue #546: Eingangsrechnung ohne jede Kategorie nicht automatisch buchen -
+            # _buche_pfad_a() bräche ab und der Rollback verwürfe alle bisherigen Buchungen
+            # dieses Laufs; die Transaktion bleibt offen, beim manuellen Abgleich wird die
+            # Kategorie abgefragt
+            if (
+                len(score3_treffer) == 1
+                and score3_treffer[0].typ == "eingang"
+                and not (unternehmen and unternehmen.ist_kleinunternehmer)
+                and _eingangs_kategorie_id(score3_treffer[0]) is None
+            ):
+                offen += 1
+            elif len(score3_treffer) == 1:
                 _, forderung = _buche_pfad_a(db, tx, score3_treffer[0], unternehmen=unternehmen)
                 gebucht += 1
                 if forderung:
@@ -1057,17 +1171,33 @@ def auto_buchen(konto_id: int, import_id: Optional[int] = None, db: Session = De
                 else:
                     logger.info("auto_buchen: kein Surplus → keine Forderung")
             elif tx.kategorie_id:
-                _buche_pfad_b(db, tx)
+                eintrag_b = _buche_pfad_b(db, tx)
+                hinweis = hinweis or hinweis_freie_ig_buchung(eintrag_b)
                 gebucht += 1
             else:
                 offen += 1
         except Exception:
             logger.exception("auto_buchen tx=%s Fehler", tx.id if tx else "?")
             db.rollback()
+            hinweis = None  # Rollback verwirft auch die bisher gebuchten Transaktionen
             fehler += 1
 
     db.commit()
-    return AutoBuchenResult(gebucht=gebucht, offen=offen, forderungen=forderungen, fehler=fehler, import_id=import_id)
+    return AutoBuchenResult(gebucht=gebucht, offen=offen, forderungen=forderungen, fehler=fehler, import_id=import_id,
+                            hinweis=hinweis)
+
+
+@router.get("/{konto_id}/jahre")
+def transaktionsjahre(konto_id: int, db: Session = Depends(get_db)) -> list[int]:
+    """Issue #565: Jahre mit Transaktionen dieses Kontos (absteigend) für die Jahresauswahl."""
+    from sqlalchemy import extract
+    jahre = (
+        db.query(extract("year", BankTransaktion.datum))
+        .filter(BankTransaktion.konto_id == konto_id)
+        .distinct()
+        .all()
+    )
+    return sorted({int(j[0]) for j in jahre if j[0] is not None}, reverse=True)
 
 
 @router.get("/{konto_id}", response_model=BankTransaktionenListResponse)
@@ -1148,6 +1278,8 @@ def abgleich_transaktion(tx_id: int, db: Session = Depends(get_db)):
             restbetrag = rechnung.brutto_gesamt - rechnung.bezahlt_betrag
             vorschlaege.append(AbgleichVorschlag(
                 rechnung_id=rechnung.id,
+                typ=rechnung.typ,
+                dokument_typ=rechnung.dokument_typ or "Rechnung",
                 rechnungsnummer=rechnung.rechnungsnummer or "?",
                 externe_belegnr=rechnung.externe_belegnr or None,
                 partner=_partner_name(rechnung),
@@ -1182,6 +1314,7 @@ def buche_transaktion(
         raise HTTPException(status_code=409, detail="bereits_gebucht")
 
     forderung = None
+    hinweis = None
     if data.rechnung_id:
         rechnung = db.query(Rechnung).filter(Rechnung.id == data.rechnung_id).first()
         if not rechnung:
@@ -1193,12 +1326,23 @@ def buche_transaktion(
         restbetrag = abs(rechnung.brutto_gesamt - rechnung.bezahlt_betrag)
         if restbetrag <= Decimal("0.004"):
             raise HTTPException(status_code=409, detail="Rechnung ist bereits vollständig bezahlt.")
+        if data.rest_privat:
+            if rechnung.typ != "eingang" or rechnung.dokument_typ == "Gutschrift" or tx.betrag >= 0:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Ein privater Anteil ist nur bei Abbuchungen für Eingangsrechnungen möglich.",
+                )
+            if not _privatentnahme_kategorie(db):
+                raise HTTPException(status_code=422, detail="Kategorie „Privatentnahme“ nicht gefunden.")
 
-        _, forderung = _buche_pfad_a(db, tx, rechnung, data.betrag_zu_buchen)
+        _, forderung = _buche_pfad_a(
+            db, tx, rechnung, data.betrag_zu_buchen, rest_privat=data.rest_privat,
+            kategorie_id=data.kategorie_id,
+        )
     else:
         if not tx.kategorie_id:
             raise HTTPException(status_code=422, detail="keine_kategorie")
-        _buche_pfad_b(db, tx)
+        hinweis = hinweis_freie_ig_buchung(_buche_pfad_b(db, tx))
 
     db.commit()
     db.refresh(tx)
@@ -1216,8 +1360,151 @@ def buche_transaktion(
             )
     if forderung:
         resp.forderung_id = forderung.id
+    resp.hinweis = hinweis
 
     return resp
+
+
+# ---------------------------------------------------------------------------
+# Umbuchung zwischen eigenen Konten (Geldtransit) – Community-Frage Pascal
+# ---------------------------------------------------------------------------
+# Bisher wurden Umbuchungen nur „ignoriert“ (#379): erfolgsneutral, aber ohne Buchung - im
+# DATEV-Export wichen die Salden beider Konten vom Kontoauszug ab. Jetzt bucht jede Seite auf
+# „Geldtransit“ (Kontenart Neutral: weder EÜR noch UStVA), das Transitkonto gleicht sich aus.
+
+UMBUCHUNG_TAGE = 5
+
+
+class UmbuchungGegenstueck(BaseModel):
+    tx_id: int
+    konto_id: int
+    konto_name: str
+    datum: date
+    betrag: Decimal
+    partner_name: Optional[str] = None
+    verwendungszweck: Optional[str] = None
+
+
+class UmbuchungVorschlag(BaseModel):
+    gegenstuecke: list[UmbuchungGegenstueck]
+    kassenstand: Decimal
+
+
+class UmbuchungRequest(BaseModel):
+    # transaktion = Gegenstück aus einem anderen importierten Konto (gegen_tx_id),
+    # kasse = Gegenseite als Bar-Buchung (Abhebung/Einzahlung), keine = nur diese Seite
+    gegenseite: str = "keine"
+    gegen_tx_id: Optional[int] = None
+
+
+def _geldtransit_kategorie(db: Session) -> Kategorie:
+    from database.seed import GELDTRANSIT_NAME
+    kat = (db.query(Kategorie)
+           .filter(Kategorie.name == GELDTRANSIT_NAME, Kategorie.kontenart == "Neutral")
+           .first())
+    if not kat:
+        raise HTTPException(status_code=422, detail="Kategorie „Geldtransit“ nicht gefunden.")
+    return kat
+
+
+def _umbuchung_buchbar(tx: Optional[BankTransaktion]) -> BankTransaktion:
+    if not tx:
+        raise HTTPException(status_code=404, detail="Transaktion nicht gefunden.")
+    if tx.journal_id:
+        raise HTTPException(status_code=409, detail="bereits_gebucht")
+    return tx
+
+
+def _gegenstuecke(db: Session, tx: BankTransaktion) -> list[BankTransaktion]:
+    """Gegenstück auf einem anderen eigenen Konto: gleicher Betrag mit umgekehrtem Vorzeichen,
+    höchstens UMBUCHUNG_TAGE Tage entfernt, noch nicht gebucht. Bereits ignorierte zählen mit -
+    so wurden Umbuchungen bisher behandelt. Nächstes Datum zuerst."""
+    kandidaten = (
+        db.query(BankTransaktion)
+        .filter(BankTransaktion.konto_id != tx.konto_id,
+                BankTransaktion.betrag == -tx.betrag,
+                BankTransaktion.journal_id.is_(None),
+                BankTransaktion.datum >= tx.datum - timedelta(days=UMBUCHUNG_TAGE),
+                BankTransaktion.datum <= tx.datum + timedelta(days=UMBUCHUNG_TAGE))
+        .all()
+    )
+    return sorted(kandidaten, key=lambda k: (abs((k.datum - tx.datum).days), k.id))
+
+
+@router.get("/transaktion/{tx_id}/umbuchung", response_model=UmbuchungVorschlag)
+def umbuchung_vorschlag(tx_id: int, db: Session = Depends(get_db)):
+    from .journal import _get_bar_kassenstand
+    tx = _umbuchung_buchbar(db.query(BankTransaktion).filter(BankTransaktion.id == tx_id).first())
+    konten = {k.id: k.name for k in db.query(Konto).all()}
+    return UmbuchungVorschlag(
+        gegenstuecke=[UmbuchungGegenstueck(
+            tx_id=g.id, konto_id=g.konto_id, konto_name=konten.get(g.konto_id, "?"), datum=g.datum,
+            betrag=g.betrag, partner_name=g.partner_name, verwendungszweck=g.verwendungszweck,
+        ) for g in _gegenstuecke(db, tx)],
+        kassenstand=_get_bar_kassenstand(db),
+    )
+
+
+def _als_umbuchung_buchen(db: Session, tx: BankTransaktion, kat: Kategorie) -> Journaleintrag:
+    tx.kategorie_id = kat.id
+    tx.ignoriert = False
+    tx.ist_geschaeftlich = True
+    tx.user_ueberschrieben = True
+    return _buche_pfad_b(db, tx)
+
+
+@router.post("/transaktion/{tx_id}/umbuchung", response_model=list[BankTransaktionResponse], status_code=201)
+def umbuchung_buchen(tx_id: int, data: UmbuchungRequest = Body(...), db: Session = Depends(get_db)):
+    """Bucht eine Transaktion als Umbuchung auf Geldtransit, auf Wunsch zusammen mit der
+    Gegenseite (Gegenstück aus einem anderen Konto oder Bar-Buchung in der Kasse)."""
+    from .journal import _get_bar_kassenstand
+    if data.gegenseite not in ("transaktion", "kasse", "keine"):
+        raise HTTPException(status_code=422, detail="gegenseite muss transaktion, kasse oder keine sein")
+    tx = _umbuchung_buchbar(db.query(BankTransaktion).filter(BankTransaktion.id == tx_id).first())
+    kat = _geldtransit_kategorie(db)
+
+    gegen: Optional[BankTransaktion] = None
+    if data.gegenseite == "transaktion":
+        gegen = _umbuchung_buchbar(db.query(BankTransaktion).filter(BankTransaktion.id == data.gegen_tx_id).first())
+        if gegen.id not in {g.id for g in _gegenstuecke(db, tx)}:
+            raise HTTPException(status_code=409, detail="Die Transaktion passt nicht als Gegenstück "
+                                "(anderes Konto, gleicher Betrag mit umgekehrtem Vorzeichen, höchstens "
+                                f"{UMBUCHUNG_TAGE} Tage Abstand).")
+    elif data.gegenseite == "kasse" and tx.betrag > 0:
+        # Einzahlung aufs Konto: das Geld kommt aus der Kasse - Kassenbestand prüfen wie im Journal
+        kassenstand = _get_bar_kassenstand(db)
+        if tx.betrag > kassenstand:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Kassenstand nicht ausreichend. Aktueller Kassenstand: {kassenstand:.2f} €, "
+                       f"Einzahlung: {tx.betrag:.2f} €.",
+            )
+
+    _als_umbuchung_buchen(db, tx, kat)
+    if gegen is not None:
+        _als_umbuchung_buchen(db, gegen, kat)
+    elif data.gegenseite == "kasse":
+        konto = db.query(Konto).filter(Konto.id == tx.konto_id).first()
+        kontoname = konto.name if konto else "Bankkonto"
+        felder = _felder_aus_data(JournalEintragCreate(
+            datum=tx.datum,
+            beschreibung=(f"Abhebung von {kontoname}" if tx.betrag < 0 else f"Einzahlung auf {kontoname}")[:255],
+            kategorie_id=kat.id,
+            zahlungsart="Bar",
+            art="Einnahme" if tx.betrag < 0 else "Ausgabe",
+            brutto_betrag=abs(tx.betrag),
+            ust_satz=Decimal("0"),
+            vorsteuerabzug=False,
+        ), db)
+        bar = Journaleintrag(belegnr=_naechste_belegnr(db, tx.datum), immutable=False, **felder)
+        bar.signatur = signatur_journaleintrag(bar)
+        db.add(bar)
+
+    db.commit()
+    ergebnis = [tx] + ([gegen] if gegen is not None else [])
+    for t in ergebnis:
+        db.refresh(t)
+    return [_enriche_tx(t, {}, {}) for t in ergebnis]
 
 
 class JournalVerknuepfenRequest(BaseModel):
@@ -1243,10 +1530,8 @@ def journal_verknuepfen(
         # update_eintrag() automatisch hier, das deckt aber nicht storno_eintrag()/
         # storno_rechnung(), wo es keine automatische Nachfolgebuchung gibt).
         alt = db.query(Journaleintrag).filter(Journaleintrag.id == tx.journal_id).first()
-        alt_ist_storniert = alt and db.query(Journaleintrag).filter(
-            Journaleintrag.gruppe_id == (alt.gruppe_id or alt.id),
-            Journaleintrag.beschreibung.like("STORNO %"),
-        ).first() is not None
+        from utils.storno_kette import storno_zu
+        alt_ist_storniert = alt is not None and storno_zu(db, alt) is not None  # Issue #601
         if not alt_ist_storniert:
             raise HTTPException(status_code=409, detail="bereits_verknuepft")
 

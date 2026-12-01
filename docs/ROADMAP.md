@@ -88,7 +88,7 @@ kommen Rechnungen überwiegend per Mail. Zwei Zugangswege mit gemeinsamem Kern
 
 ## 📋 Nach v0.7.4 – vorgemerkt
 
-- [ ] **Rechnungsnummer erst beim Finalisieren** (Issue #465, pasarn) – bisher ziehen Entwürfe von
+- [x] **Rechnungsnummer erst beim Finalisieren** (Issue #465, pasarn; erneut gemeldet in #551 von Markus – umgesetzt in v0.7.14: `NUMMER_BEI_FINALISIERUNG` / `_nummer_beim_finalisieren()` in `api/rechnungen.py`; Proforma→Rechnung behält die sofortige Nummer, weil dort direkt die Zahlung gebucht wird) – bisher ziehen Entwürfe von
   Ausgangs-/Eingangs-/Abschlagsrechnungen und Gutschriften ihre Nummer schon beim Anlegen
   (`_create_rechnung()` sowie ~10 Umwandlungswege: Angebot/Auftrag/Lieferschein/Proforma → Rechnung,
   Sammelrechnung, Ersatzrechnung, Gutschrift, wiederkehrende Rechnungen); gelöschte Entwürfe hinterlassen
@@ -98,7 +98,16 @@ kommen Rechnungen überwiegend per Mail. Zwei Zugangswege mit gemeinsamem Kern
   angelegte Rechnungen sofort; Frontend mit fehlender Nummer (Liste, Vorschau-PDF „Entwurf“,
   Mail-Platzhalter, Dateinamen); bestehende Entwürfe behalten ihre Nummer (kein Doppel-Vergeben);
   Angebot/Auftrag/Lieferschein unverändert (Proforma-Entwürfe sind bereits ohne Nummer).
-- [ ] **Meldezeitraum ZM / KZ 21 / KZ 41** – siehe Abschnitt ELSTER-Export unten.
+- [x] **Meldezeitraum ZM / KZ 21 / KZ 41** (Issue #497) – in v0.7.8 umgesetzt (PR #498), Forderungsausfall in v0.7.12 (PR #521); siehe Abschnitt ELSTER-Export unten.
+- [x] **Lagerführung: einheitliche Regel für den Lagerabgang** (Issue #505, v0.7.12) – Angebot und Proforma
+  buchen fälschlich ab, Lieferschein + Rechnung doppelt. Regel: Angebot/Proforma/Auftrag nie,
+  Lieferschein beim Finalisieren, Rechnung nur ohne Lieferschein; Bestandsdaten unterscheiden.
+- [x] **Adressrollen je Dokument** (Issue #495, Gerti: Betreiber mit ~100 Standorten, v0.7.11) –
+  weitere Adressen des Kunden (Filialen/Standorte) als Empfänger (Angebot), Rechnungs- und
+  Lieferadresse (Auftrag/Proforma/Rechnung), Lieferadresse im Adressfeld (Lieferschein); eigene
+  Mailadresse je Adresse; Weitergabe bei allen Umwandlungen; E-Rechnung Käufer/ShipTo.
+- [ ] **Folge #495:** Suche statt Auswahlliste bei vielen Filialen; Filiale in Dokumentlisten
+  anzeigen/filtern; Anrede je Adresse (Ansprechpartner der Filiale) – erst bei Rückmeldung
 - [x] **E-Rechnung: richtige Steuerkategorie** (Issue #467, erledigt für v0.7.5) – 0-%-Positionen bekommen im ZUGFeRD-XML
   immer „Z“; richtig wären AE (Reverse Charge), K (ig. Lieferung), G (Ausfuhr), O (Drittland) mit
   Befreiungsgrund (BT-120/121).
@@ -106,9 +115,18 @@ kommen Rechnungen überwiegend per Mail. Zwei Zugangswege mit gemeinsamem Kern
   Standard-Vorlage, Schalter unter Einstellungen → Rechnungsvorlagen.
 - [x] **Eigene Bemerkung für die E-Rechnung (BT-22)** (Issue #474, erledigt für v0.7.5) – Opt-in-Feld unter
   dem Einleitungstext, Vorrang vor den Notizen; BT-13/BT-22-Hinweise an den Formularfeldern.
-- [ ] **XRechnung für öffentliche Auftraggeber** (Anfrage Handwerksbetriebe) – Kundenfeld „Leitweg-ID“,
-  das statt der Kundennummer in BT-10 (BuyerReference) geschrieben wird; optional Download der reinen
-  XRechnung-XML (bisher nur hybrides ZUGFeRD-PDF), da manche Behördenportale nur XML annehmen.
+- [x] **XRechnung für öffentliche Auftraggeber** (Issue #530, v0.7.11) – Opt-in unter Funktionen,
+  Kunden-Schalter „Öffentlicher Auftraggeber“ mit Leitweg-ID (Prüfziffer) in BT-10; reine XRechnung-XML
+  als archiviertes Original, PDF als Sichtkopie; Pflichtangaben-Prüfung beim Finalisieren.
+- [ ] **Folge #530:** Versand über Peppol; Prüfung gegen den KoSIT-Validator in CI; Gutschrift (381)
+  an öffentliche Auftraggeber
+- [x] **ZUGFeRD-Anhänge auch im PDF-Container** (Issue #527, v0.7.11) – Büroklammer im PDF-Viewer,
+  `URIID #ef=` in der XML
+- [x] **Datenauskunft per Mail** (Issue #526, v0.7.11) – Art. 15 DSGVO bei Kunden/Lieferanten
+- [x] **Dokumentenpakete: Reihenfolge änderbar** (Issue #524, v0.7.11)
+- [x] **Lesbare Backend-Fehler statt „Failed to fetch“** (Issue #537, v0.7.11) – Fehler-Middleware
+  innerhalb von CORS, Traceback in backend.log
+- [ ] **StrEnums für Dokumenttyp/Rechnungstyp** (Issue #528) – nach 1.0 im Refactoring-Durchgang
 - [ ] **Reverse Charge für Bauleistungen im Inland** (§13b Abs. 2 Nr. 4 / Abs. 5 UStG, Anfrage
   Handwerksbetriebe) – Ausgangsrechnung eines Handwerkers an einen deutschen Bauunternehmer ohne USt mit
   Hinweis „Steuerschuldnerschaft des Leistungsempfängers“; bisher nur für EU-Kunden möglich
@@ -122,16 +140,147 @@ kommen Rechnungen überwiegend per Mail. Zwei Zugangswege mit gemeinsamem Kern
   Meldung (ZM-Menü bisher für §19 gesperrt). Vor Umsetzung fachlich prüfen (u. a. ob eigene USt-IdNr.
   Voraussetzung ist, Zusammenspiel mit §19-Hinweis auf der Rechnung, UStVA bleibt unberührt).
 
+## ✅ v0.7.10 – Sicherheitskorrekturen (Security-Audit von lindesbs)
+
+- [x] Sicherheitskorrekturen am lokalen Hintergrunddienst (Backup-Wiederherstellung, Anzeige fremder
+  Inhalte, Herkunftsprüfung, XML-Parser, Dateirechte); Details im Sicherheitshinweis nach dem Release
+- [x] `SECURITY.md`: vertrauliche Meldung über GitHub
+- [x] Abhängigkeiten aktualisiert (Dependabot)
+- [x] Folge-Release v0.7.12: weitere Härtung zwischen Oberfläche und Hintergrunddienst (Sitzungsschlüssel,
+  signierte Links, keine Dateipfade über die Schnittstelle, CSP, Passwörter im Schlüsselbund)
+
+## ✅ v0.7.14 – DATEV: Kreditor als Personenkonto bei direkten Ausgaben (Issue #566)
+
+Seit v0.7.13 können direkt gebuchte Ausgaben (Journal, Split, Buchungsvorlage) einen Lieferanten
+tragen (`journal.lieferant_id`, Migration 192). Der DATEV-Export nutzt bisher nur bei Einnahmen den
+Debitor des Kunden als Personenkonto.
+
+- [x] DATEV-Export: bei Ausgaben mit `lieferant_id` die Kreditornummer (`lieferanten.kreditor_nr`,
+  Migration 115) als Personenkonto, analog zum Debitor bei Einnahmen (`datev.py`, `_personenkonto()`)
+- [x] Prüfen: Wechselwirkung mit Zahlungen auf Eingangsrechnungen (Partner kommt immer zuerst aus der
+  Rechnung, auch bei Erstattungen) und mit Buchungen ohne Lieferant (unverändert leer)
+- [x] Debitor bei Zahlungen auf Ausgangsrechnungen über `rechnung.kunde_id`; Storno-Gegenbuchungen
+  ohne eigenen Partner bekommen das Personenkonto der Originalbuchung (`gruppe_id`)
+- [x] Lieferanten: direkte Ausgaben im neuen Reiter „Ausgaben“ (`GET /journal?lieferant_id=`), im
+  Kontokorrent bewusst nicht (sofort bezahlt, keine Verbindlichkeit)
+
+## ✅ v0.7.14 – Mehrere Belege je Buchung (Issue #568, Stufe 2)
+
+Seit v0.7.13 hängt das Buchen aus einer Vorlage den Vertrag als eigene Kopie an (Stufe 1). Eine
+Journalbuchung trägt aber weiterhin nur einen Beleg (`journal.beleg_id`) – lädt man beim Buchen eine
+Monatsabrechnung hoch, ersetzt sie den Vertrag.
+
+- [x] Neue Tabelle `journal_anhaenge` (Migration 197), `journal.beleg_id` als ersten Anhang übernommen
+  (nur INSERT, versiegelte Zeile unverändert); `beleg_id` bleibt Hauptbeleg für ältere Leser
+- [x] Buchungsformular, Split, Buchungsvorlage: mehrere Belege; Vorlage hängt Vertrag **und** eigene Belege an
+- [x] Buchungsdetail, Beleg-Ansicht, GoBD-Export (alle einzeln), DATEV-Belegexport (zu einem PDF
+  zusammengeführt, `utils/belege_zusammenfuehren.py`)
+- [x] Anhängen/Entfernen nach dem Festschreiben gesperrt (API + Trigger `protect_journal_anhaenge_delete`)
+
+## 📋 Belegverwaltung / DMS (Issue #575, Community-Wunsch Markus)
+
+Seit v0.7.13 ist der Beleg einer finalisierten Rechnung festgeschrieben (nicht löschbar, nicht
+ersetzbar, Prüfsumme und Upload-Zeitpunkt sichtbar) – wie im Journal nach dem Festschreiben.
+Ein eigenständiges Dokumentenmanagement fehlt noch:
+
+- [ ] Belegeingang ohne Buchung: Belege zuerst ablegen, später einer Rechnung/Buchung zuordnen
+- [ ] Herkunft je Beleg (Upload, Rechnungspostfach mit Absender/Betreff/Datum der Mail, Scan)
+- [ ] Änderungshistorie je Beleg (zugeordnet, Zuordnung gelöst, PDF/A erzeugt) – GoBD-geschützt
+- [ ] Belegsuche über alle Belege: Dateiname, externe Rechnungsnummer, Lieferant, Betrag, Volltext (OCR)
+- [ ] Prüfsumme bei Export/Betriebsprüfung gegen die gespeicherte Datei verifizieren
+
+## ✅ v0.7.14 – Zahlungsart „Privat bezahlt“ (Issue #470, Vorstufe zu #162)
+
+Betriebsausgaben, die privat bezahlt werden (Privatkonto, privates PayPal, bar aus der eigenen
+Tasche), sind eine Einlage. Bisher erscheinen sie nicht in EÜR-Zeile 108 (Vordruck 2026; Basis 107,
+nur Kategorie „Privateinlage“ zählt), und der DATEV-Export bucht sie gegen das Bankkonto.
+
+- [x] Zahlungsart „Privat bezahlt“ (`zahlungsart="Privat"`, nur Ausgaben) in „Zahlung erfassen“
+  (Eingangsrechnung), Buchungsformular und Split-Buchung
+- [ ] Bank-/CSV-Import: offen – ein importiertes Konto ist ein Betriebskonto; „Privat bezahlt“ ergibt
+  dort nur Sinn, wenn ein Privatkonto importiert wird (eigener Kontotyp) – bei Bedarf nachziehen
+- [x] DATEV: Gegenkonto = Privateinlage-Konto (`datev.py::_privateinlage_konto()`, aus der Kategorie
+  „Privateinlage“, Rückfall SKR03 1890 / SKR04 2180)
+- [x] EÜR Zeile 107 (Basis) / 108 (2026): brutto als Einlage (`euer.py::_privat_bezahlt_beitrag()`),
+  auch in der Kategorie-Aufschlüsselung; Betriebsausgabe und Vorsteuer bleiben wie gebucht
+- [x] Kassenbestand, Tagesabschluss und Bankabgleich unberührt (kein Bar, keine Bankbuchung)
+- [x] Storno/„Zahlung korrigieren“ mit derselben Zahlungsart (Storno übernimmt sie, Korrektur bietet sie bei Ausgaben an)
+
+## 📋 v0.7.12 – Reverse Charge mit privatem Anteil (Issue #503)
+
+Gemeinsam mit dem Verrechnungskonto (Abschnitt unten) in v0.7.12 – beides Steuer-/Buchungslogik ohne
+größere neue Oberfläche.
+
+Rechtslage: Bei § 13b wird die USt auch für den privaten Anteil voll geschuldet (§ 13b Abs. 5 UStG) →
+KZ 46/47 immer voll, Vorsteuer (KZ 67) nur für den betrieblichen Anteil. Heute: Vorsteuer-Anteil hängt
+nur an der Kategorie (`vorsteuer_prozent`) und wird bei Reverse Charge bewusst ignoriert
+(`_berechne_vorsteuer`, #339); eine Splitbuchung mit Privat-Kategorie verliert die §13b-Steuer
+(Privat erzwingt 0 % in `_felder_aus_data`) → KZ 46/47 zu niedrig.
+
+- [ ] Feld **„privater Anteil %“** an der Buchung (Journal-Buchungsformular und Zahlungsdialog der
+  Eingangsrechnung), nur bei Kategorien mit `ust_sonderfall` sichtbar
+- [ ] erzeugt zwei verknüpfte Einträge (`gruppe_id`): betrieblicher Teil wie bisher (Vorsteuer voll
+  auf diesen Teil), privater Teil auf „Privatentnahme“ mit `ust_sonderfall` und voller §13b-Steuer,
+  `vorsteuerabzug=False`
+- [ ] vor dem Umsetzen prüfen: EÜR-Behandlung der §13b-Steuer (Zeile 17/57/58) – der private Teil
+  samt seiner Steuer darf keine Betriebsausgabe werden; DATEV-BU-Schlüssel des privaten Teils;
+  `vorsteuer_ansprueche` (Soll-Prinzip ab 01.10.2026, #338) für Eingangsrechnungen anteilig
+- [ ] Storno und „Zahlung korrigieren“ beider Teile gemeinsam
+- Bis dahin: Wertabgabe-Weg (voll abziehen, privaten Anteil als unentgeltliche Wertabgabe mit
+  19 % versteuern) ergibt dieselbe Zahllast
+
+## 📋 v0.7.12 – Guthaben über ein Verrechnungskonto (Nebenfund Issue #502)
+
+Guthaben aus Überzahlungen (Lieferanten-/Kundenguthaben, auch aus dem Mahnwesen) stehen nur als
+offener Posten in `forderungen`, nicht im Journal. Folgen im DATEV-Export:
+1. Überzahlung: Bankkonto weicht bis zur Rückzahlung vom Kontoauszug ab.
+2. Verrechnung mit der nächsten Rechnung (`zahlungsart="Verrechnung"`): kein Gegenkonto →
+   **übersprungen**, echter Aufwand/Erlös samt Steuer fehlt dauerhaft im Export. Seit v0.7.8
+   meldet der Export diese Buchungen einzeln mit Belegnummer (Sofortmaßnahme).
+3. Rückerstattung (`ist_rueckerstattung`): schließt den Posten ohne Buchung.
+
+- [ ] Überschuss als erfolgsneutrale Buchung Bank → Verrechnungskonto (SKR03/SKR04 am
+  DATEV-Kontenrahmen 2026 in `vorlagen/kategorien/` prüfen), Verrechnung gegen das
+  Verrechnungskonto statt ohne Gegenkonto, Rückerstattung Verrechnungskonto → Bank
+- [ ] EÜR/UStVA/Cockpit/Kontokorrent unberührt (erfolgsneutral) – eigene Kontenart bzw.
+  `euer_zeile` NULL ohne Meldung unter `nicht_zugeordnet`
+- [ ] Alle Entstehungs- und Auflösungswege: `bank_import._buche_pfad_a`, `auto_buchen`
+  (Rückerstattungs-Erkennung), `mahnwesen.verteile_mahnung_zahlung`, `forderungen` (verrechnen,
+  ausgleichen, ausbuchen), Kundenguthaben aus `rechnungen.py`
+- [ ] Übergang: offene Guthaben von vor dem Umbau haben keine Verrechnungskonto-Buchung →
+  erkennbar (z. B. Verweis auf die Überschuss-Buchung an der Forderung) auf dem alten Weg auflösen,
+  sonst Saldo ohne Gegenstück auf dem Verrechnungskonto
+- Eigenes Release, da Geldflüsse an vielen Stellen betroffen; Backend-lastig, daher nicht von der
+  Oberflächen-Zurückstellung bis v0.8.0 erfasst
+
+### Umbuchung zwischen eigenen Konten (Geldtransit) – Community-Frage Pascal, 2026-11-14
+
+Heute: Umbuchungen (z. B. Geschäftskonto → Rücklagenkonto für die USt) werden im Bank-Import auf
+beiden Seiten „Ignoriert“ (#379) – erfolgsneutral, aber ohne Buchung. Folge im DATEV-Export: die
+Salden der beiden Bankkonten weichen von den Kontoauszügen ab. Gleiche Bauart wie das
+Verrechnungskonto oben, daher gemeinsam angehen.
+
+- [x] Im Bank-Import „Umbuchung“ statt nur „Ignorieren“ (v0.7.15): Kategorie „Geldtransit“ (Neutral,
+  SKR03 1360 / SKR04 1460, geprüft am DATEV-Kontenrahmen 2026), jede Seite bucht gegen ihr Konto
+  (`konten.datev_kontonummer`)
+- [x] Gegenstück auf dem anderen Konto vorschlagen (gleicher Betrag mit umgekehrtem Vorzeichen,
+  ± 5 Tage), beide Seiten zusammen buchen; alternativ Gegenseite bar in der Kasse (Abhebung/Einzahlung,
+  Kassenbestand geprüft) oder nur diese Seite
+- [x] EÜR/UStVA/Cockpit unberührt (Kontenart Neutral); bereits ignorierte Umbuchungen bleiben, lassen
+  sich aber nachträglich als Umbuchung buchen
+- [x] Jedes neue Konto bekommt beim Anlegen die nächste freie DATEV-Nummer (Bank 1–5), auch im
+  Setup-Wizard; PayPal-Konten ohne Nummer bekommen einen Vorschlag zum Übernehmen, der DATEV-Export
+  warnt, wenn Zahlungen auf Geldtransit landen (SKR04-PayPal-Standard 1460)
+
 ## 📋 v0.7.8 – vorgemerkt
 
-- [ ] **Steuerfreie Umsätze nach § 4 UStG in den Unternehmensdaten** (Issue #492, Folge aus #480) –
-  Auswahlfeld z. B. „keine / § 4 Nr. 14 Heilberufe / § 4 Nr. 21 Unterricht“. Steuert: EÜR-Zeile 13
-  (Kz 119) bei Kleinunternehmern, Pflichthinweis auf der Rechnung (§ 14 Abs. 4 Nr. 8 UStG, im
-  absender_snapshot eingefroren), Kleinunternehmergrenze (#491), EÜR-Zeile 16 statt 15 bei
-  Regelbesteuerung. **Vorher klären:** gelten damit alle Einnahmen als steuerfrei oder nur bestimmte
-  Kategorien/Positionen (gemischte Fälle, z. B. Ärztin mit steuerpflichtigen Gutachten)?
-  Neues `unternehmen`-Feld → 5-Stellen-Checkliste + Setup-Wizard mit leerer DB testen.
-- [ ] **Kleinunternehmer-Warnung im Dashboard** (Issue #491, zusammen mit #492) – bisher nur
+- [x] **Steuerfreie Umsätze nach § 4 UStG in den Unternehmensdaten** (Issue #492, Folge aus #480,
+  erledigt für v0.7.8) – Auswahlfeld „keine / § 4 Nr. 14 Heilberufe / § 4 Nr. 21 Unterricht“.
+  Entschieden: Kennzeichen **je Rechnung** (`rechnungen.steuerfrei_4`, vorbelegt aus den Stammdaten),
+  gemischte Fälle über getrennte Rechnungen. Wirkt auf Positionen 0 %, Pflichthinweis (im
+  absender_snapshot eingefroren), E-Rechnung Kategorie E, EÜR Zeile 16 bzw. 12 + 13, UStVA Kz 48,
+  Kleinunternehmergrenze. Setup-Wizard mit leerer DB getestet.
+- [x] **Kleinunternehmer-Warnung im Dashboard** (Issue #491, erledigt für v0.7.8) – bisher nur
   100.000 € fürs laufende Jahr aus Ausgangsrechnungen (`api/setup.py::kleinunternehmer_umsatz`).
   Neu: Gesamtumsatz nach § 19 Abs. 2 UStG aus der EÜR (Zeile 12 minus Zeile 13, enthält auch
   Journal-Einnahmen, Zahlungsdatum statt Rechnungsdatum), ohne steuerfreie § 4-Umsätze aus #492;
@@ -142,17 +291,52 @@ kommen Rechnungen überwiegend per Mail. Zwei Zugangswege mit gemeinsamem Kern
 
 ---
 
+## 📋 GbR / Personengesellschaften – Gesellschafter und Gewinnverteilung (Issue #402)
+
+Vorarbeit für die gesonderte und einheitliche Feststellung (§§ 179, 180 AO: ESt 1 B, Anlage FB, Anlage FE 1).
+Bedarf von mehreren GbRs gemeldet (derdobbi, melvinionair mit 4 Gesellschaftern), daher aus den Ideen
+eingeplant. Version noch offen. Keine ELSTER-Übermittlung – Berechnung und Auswertung reichen.
+Rückmeldung melvinionair (2026-11-08): Stufe 1 reicht dort vollständig (kein Vorabgewinn, keine
+Sonderbetriebseinnahmen/-ausgaben) → Stufe 1 eigenständig ausliefern, Stufe 2 erst bei konkretem Bedarf.
+
+Ausgangslage: Buchhaltung, Rechnungen und EÜR laufen rechtsformunabhängig, eine GbR kann RechnungsFee
+für den Gesamtbetrieb schon nutzen. Es fehlt die Ebene darunter: `unternehmen` ist ein Singleton,
+Privatentnahme/-einlage laufen nur über Kategorien ohne Personenbezug.
+
+- [ ] **Stufe 1 – Gesellschafter und Verteilung**
+  - Schalter „Gesellschafter“ automatisch an, sobald eine Personengesellschaft als Rechtsform
+    gewählt wird – GbR, OHG, KG, PartG (Stammdaten und Setup-Wizard), manuell abwählbar; die
+    Automatik greift nur beim Wechsel der Rechtsform, eine Abwahl bleibt bestehen. Bestehende
+    Installationen mit diesen Rechtsformen per Migration einschalten. Bei „Sonstige“ manuell
+    aktivierbar. OHG, KG und PartG fehlen bisher in der Rechtsform-Auswahl – beim Umsetzen ergänzen
+    (UnternehmenPage + StepSteuern)
+  - Gesellschafter-Stammdaten: Name, Anschrift, Steuernummer/IdNr. (Anlage FB), Beteiligungsquote und
+    Gewinn-/Verlustquote getrennt, Gültigkeit je Wirtschaftsjahr (Ein-/Austritt im Jahr)
+  - Privatentnahmen und -einlagen je Gesellschafter: Personenbezug an der Journalbuchung (Auswahlfeld
+    bei Privat-Kategorien), Altbuchungen ohne Bezug in der Auswertung als „nicht zugeordnet“
+  - Jahresauswertung: EÜR-Gewinn der Gesellschaft, Anteil je Gesellschafter, Entnahmen/Einlagen je
+    Gesellschafter, als Vorlage für Anlage FE 1 (PDF/CSV)
+- [ ] **Stufe 2 – Vorabgewinn und Sonderbereich** (nur bei konkretem Bedarf, Rückmeldung derdobbi offen)
+  - Vorabgewinn/Tätigkeitsvergütung je Gesellschafter vor der Quotenverteilung
+  - Sonderbetriebseinnahmen/-ausgaben je Gesellschafter (z. B. eigenes Fahrzeug, Arbeitszimmer,
+    Darlehenszinsen) – nicht in der EÜR der Gesellschaft, aber im Ergebnisanteil
+  - später denkbar: Sonderbetriebsvermögen, Ergänzungsrechnungen
+- Nicht betroffen: Umsatzsteuer und Gewerbesteuer – Steuerschuldner bleibt die Gesellschaft.
+
+---
+
 ## 📋 ELSTER-Export: Umsatzsteuer-Voranmeldung und Zusammenfassende Meldung (Issue #360)
 
 Wunsch von Peter1061, Recherche von herrschmidt (Issue #360): Kennzahlen nicht mehr in ELSTER abtippen.
 
 - [x] **Stufe 1 – Datei für den Upload in Mein ELSTER** (keine Registrierung, kein Zertifikat) – umgesetzt von herrschmidt (PR #460), Kennzahlen-Fehler davor behoben (#456 ZM, #457 KZ 43/87, #458 KZ 41, #459 §13b/Kleinunternehmer):
-- [ ] **Meldezeitraum ZM / KZ 21 / KZ 41 gesetzeskonform** (nach v0.7.4, Recherche herrschmidt in PR #460, am Gesetzestext geprüft): bisher nach Zahlungsdatum – unbezahlte EU-Lieferungen fehlen ganz. Laut §18a Abs. 8 und §18b UStG gilt, unabhängig von Ist-Versteuerung:
-  - **L / KZ 41** (ig. Lieferung): Monat der Rechnungsausstellung, spätestens Monat nach der Lieferung
-  - **S / KZ 21** (sonstige Leistung §3a Abs. 2): Monat der Ausführung (`leistung_bis` → `leistung_von` → Rechnungsdatum)
-  - Quelle wird die Rechnung (Netto), nicht die Zahlung; ZM und UStVA weiter aus derselben Quelle
-  - Korrekturen nach §17 (§18a Abs. 7, §18b Satz 4) als eigene Minusbeträge im Monat des Ereignisses: Storno, Gutschrift, Skonto, Forderungsausfall (`forderungsausfall_buchen`, #252 – dortige Begründung „nichts zu korrigieren“ gilt dann nicht mehr)
-  - Übergang per Stichtag wie beim Vorsteuer-Cutover (#338): Rechnungen ab Stichtag nach neuer Regel, ältere bleiben beim Zahlungsdatum – sonst Doppel- bzw. Fehlmeldungen. Vorschlag: Beginn eines Meldezeitraums (z. B. 01.01.2027)
+- [ ] **Meldezeitraum ZM / KZ 21 / KZ 41 gesetzeskonform** (Issue #497, v0.7.8 mit PR #498 von 5eBeKs, Forderungsausfall im Folge-PR, Recherche herrschmidt in PR #460, am Gesetzestext geprüft): bisher nach Zahlungsdatum – unbezahlte EU-Lieferungen fehlen ganz. Laut §18a Abs. 8 und §18b UStG gilt, unabhängig von Ist-Versteuerung:
+  - **L / KZ 41** (ig. Lieferung): Monat der Rechnungsausstellung, spätestens Monat nach der Lieferung – umgesetzt
+  - **S / KZ 21** (sonstige Leistung §3a Abs. 2): Monat der Ausführung (`leistung_bis` → `leistung_von` → Rechnungsdatum) – umgesetzt
+  - Quelle wird die Rechnung (Netto), nicht die Zahlung; ZM und UStVA weiter aus derselben Quelle (`utils/zm_meldezeitraum.py`); Abschlagsrechnungen melden 0, die Schlussrechnung die volle Leistung (#419) – umgesetzt
+  - Korrekturen nach §17 (§18a Abs. 7, §18b Satz 4) als eigene Minusbeträge im Monat des Ereignisses: Storno, Gutschrift, Skonto, Forderungsausfall (`forderungsausfall_buchen`, #252 – dortige Begründung „nichts zu korrigieren“ gilt dann nicht mehr) – umgesetzt; Forderungsausfall mit `ausfall_datum` (Migration 189, PR #521): minus im Ausfallmonat, spätere Zahlung plus in ihrem Monat (§17 Abs. 2 Nr. 1 Satz 2)
+  - Übergang per Stichtag wie beim Vorsteuer-Cutover (#338): Rechnungen ab Stichtag nach neuer Regel, ältere bleiben beim Zahlungsdatum – sonst Doppel- bzw. Fehlmeldungen. Stichtag 01.01.2027 (`CUTOVER_DATUM`); Leistungen vor dem Stichtag mit Rechnung danach melden im ersten Monat ab Stichtag, nicht rückwirkend – umgesetzt
+  - Abgestimmt in #497: Forderungsausfall (`ausfall_datum` + Migration, Minus im Ausfallmonat, Plus bei späterer Zahlung nach § 17 Abs. 2 Nr. 1 Satz 2) als eigener PR danach; freie Journal-/Bank-Buchungen auf ig. Lieferung/EU-Dienstleistung ohne Rechnungsbezug zählen weiter nach Buchungsdatum, ab Stichtag nur Hinweis beim Buchen (keine Sperre, keine Zuordnung)
   - nicht betroffen: KZ 43 (Ausfuhr) und KZ 45 (Drittland) – nicht in §18b
   - UStVA als XML: nur der Nutzdatenteil `Anmeldungssteuern` (Namensraum
     `http://finkonsens.de/elster/elsteranmeldung/ustva/v20xx`, passendes `version`-Attribut je
@@ -206,7 +390,9 @@ Planung und Aufgabenverteilung: [Meilenstein „v0.8.0“](https://github.com/ni
 
 ### 1. Fundament
 - [ ] Alle Dialoge auf die gemeinsame Modal-Basis (`components/Modal.tsx`, PR #452: `role="dialog"`,
-  `aria-modal`, `aria-labelledby`, Startfokus, Focus-Trap, Esc, Fokus zurück) – ca. 21 Dialoge
+  `aria-modal`, `aria-labelledby`, Startfokus, Focus-Trap, Esc, Fokus zurück) – ca. 21 Dialoge.
+  Neu seit dem Abzweig von `release/0.8.0` (auf `main`, kommen mit dem Merge): `BuchungsHinweisDialog`
+  (PR #498, Hinweis bei freier ig. Lieferung) – bisher ohne `role="dialog"`/`aria-modal`/Focus-Trap
 - [ ] Esc in offenen Auswahllisten (Land, Stammdaten, Datum) schließt nur die Liste, nicht den Dialog
 - [ ] `aria-live="polite"` für Statusmeldungen (Gespeichert, Fehler, Import-Ergebnisse)
 - [ ] Landmarken in `AppLayout.tsx`: `<main>`, `<nav>`, `<header>`
@@ -224,8 +410,15 @@ Planung und Aufgabenverteilung: [Meilenstein „v0.8.0“](https://github.com/ni
 - [ ] Navigation: Seitenleiste per Tab, aktiver Punkt per Enter
 - [ ] Listen (Rechnungen, Kunden …) per Pfeiltasten, Enter öffnet das Detail-Panel
 - [ ] Rechnung schreiben und finalisieren (inkl. Positionszeilen: Tab durch alle Spalten)
+- [ ] Positionen verschieben (Issue #504, thomaskron): ↑/↓-Knöpfe je Zeile + Alt+↑/↓, Positionsnummern
+  folgen automatisch; alle Positionstabellen (Rechnung, Angebot, Auftrag, Proforma, Lieferschein,
+  Wiederkehrend). Kein Drag-and-drop ohne Tastaturalternative
 - [ ] Zahlung buchen, Journal-Buchung, Eingangsrechnung importieren (inkl. Dropzone und Postfach)
 - [ ] Bestätigungsdialoge (Ja/Nein) per Enter/Leertaste, Esc schließt
+- [ ] Trennlinien (Liste ↔ Formular `useSplitterBreite`, Liste ↔ Detail `components/DetailTrennlinie.tsx`,
+  Issue #599) per Tastatur: fokussierbar, `role="separator"` + `aria-orientation="vertical"` +
+  `aria-valuenow/min/max`, Pfeiltasten verschieben (Umschalt = größere Schritte), Pos1/Ende = Min/Max,
+  Enter oder Doppelklick setzt zurück
 
 ### 4. Prüfwerkzeuge & Abnahme
 - [ ] `eslint-plugin-jsx-a11y` im Lint
@@ -245,6 +438,83 @@ Planung und Aufgabenverteilung: [Meilenstein „v0.8.0“](https://github.com/ni
 ### Später (0.8.x, kein Muss für 0.8.0)
 - Selten genutzte Bereiche (Anlage EKS, Inventur, DATEV-Details …) schrittweise nachziehen
 - Komfort-Kürzel: Strg + N (neues Dokument), Strg + S (speichern), Strg + Enter (finalisieren)
+
+---
+
+## 📋 v0.8.1 – vorgemerkt
+
+- [ ] **Anlagenverzeichnis schon beim Buchen** (Folge aus Issue #607) – wird eine Ausgabe (Journal,
+  Split, Zahlung einer Eingangsrechnung) auf einer Anlage-Kategorie gespeichert, direkt fragen
+  „Ins Anlagenverzeichnis übernehmen?“ und das Formular mit `GET /anlageverzeichnis/vorschlag/{journal_id}`
+  vorausfüllen. Seit v0.7.15 erscheinen fehlende Einträge nur nachträglich als Hinweis in Cockpit und
+  EÜR. Neuer Dialog → bewusst auf der barrierefreien Dialog-Basis aus v0.8.0.
+
+- [ ] **Modus „Nur Rechnungsstellung“** (Issue #501, Wunsch aus der Community) – Buchhaltung,
+  Auswertungen und Eingangsrechnungen ausblenden, sichtbar bleiben Fakturierung und Stammdaten.
+  Feld `unternehmen.ausgeblendete_bereiche` als Liste (vorbereitet für getrennte Schalter, Muster wie
+  `dashboard_config`), vorerst ein Schalter für alle drei Bereiche; gemeinsame Prüfung
+  `bereichSichtbar()` für Menü, Seiten (auch Direktaufruf), Dashboard-Widgets, Tastenkürzel und das
+  Tagesabschluss-Banner. Im Hintergrund wird weiter gebucht (Zahlungsstatus, Mahnwesen), nichts
+  gelöscht. Hinweis beim Einschalten, neue Frage im Setup-Wizard („Rechnungen schreiben / Rechnungen
+  und Buchhaltung“) → Wizard mit leerer DB testen. Bewusst nach v0.8.0: neue Oberfläche erst auf der
+  barrierefreien Basis, v0.8.0 baut `AppLayout.tsx`-Navigation und Dialoge um.
+- [ ] **Mehrere Rechner: neueres Backup beim Start erkennen** (Issue #461, lindesbs und TD1; Duplikat
+  #500 aus PR #473) – wer RechnungsFee abwechselnd auf zwei Rechnern nutzt und über die externen Backups abgleicht, soll beim Start erfahren, dass ein anderer Rechner ein neueres Backup geschrieben hat. Skizze: Opt-in-Schalter „Ich nutze RechnungsFee auf mehreren Rechnern“ (Standard aus – gleichzeitiges Arbeiten auf beiden Rechnern würde beim Übernehmen Daten überschreiben); Gerätekennung im Backup-Dateinamen (Rotations-Regex `_EXTERN_BACKUP_RE` anpassen); jeder Rechner merkt sich lokal außerhalb der DB (die mitwandert), welches Backup er zuletzt geschrieben/übernommen hat; Startprüfung der Zielordner (lokal/SMB) nur über Dateinamen, ohne Entschlüsseln; Hinweis „Neueres Backup von <Rechner> – übernehmen?“ über die vorhandene Wiederherstellung mit Neustart und gespeichertem Passwort; Konfliktwarnung, wenn auch lokal seit dem letzten Abgleich gearbeitet wurde (vorher automatisch lokal sichern).
+  Vor dem Übernehmen immer erst lokal sichern (TD1). Gilt für alle externen Ziele (lokal, SMB, FTPS).
+- [ ] **Spalten ein-/ausblenden** (Issue #581, Markus) – Menü „Spalten“ je Liste, auf der
+  gemeinsamen, barrierefreien Tabellen-Grundlage aus v0.8.0 (21 Seiten mit eigenen Tabellen, keine
+  gemeinsame Komponente); Menü per Tastatur und Screenreader bedienbar; Auswahl in der DB gespeichert
+  (wandert mit dem Backup, Muster wie `dashboard_config`); Anfang: Rechnungen, Journal, Kunden,
+  Lieferanten; zusätzliche Spalten wie Lieferanten-Rechnungsnr., Kategorie, Fälligkeit.
+  Vorab in v0.7.14: Lieferanten-Rechnungsnr. als zweite Zeile in der Eingangsrechnungsliste.
+- [ ] **FTPS als externes Backup-Ziel** (Issue #461, TD1) – viele haben über ihre Webseite einen
+  FTP-Zugang. FTPS (`ftplib.FTP_TLS`, keine zusätzliche Bibliothek) als Standard; unverschlüsseltes FTP
+  nur als bewusst gewählte Option mit Warnung (Zugangsdaten gehen im Klartext übers Netz – die
+  Backup-Datei selbst ist AES-256-verschlüsselt). Zugangsdaten wie bei SMB (`backup_smb_*`), Rotation
+  über `_EXTERN_BACKUP_RE` wie bei lokal/SMB, Zertifikatsprüfung mit TOFU-Option wie bei SMTP/IMAP.
+
+---
+
+## 📋 v0.9.0 – REST-API, MCP-Server und Konnektoren
+
+Reihenfolge: zuerst die öffentliche REST-API als gemeinsamer Weg, MCP und Konnektoren setzen darauf
+auf, statt eigene Zugänge zu bauen.
+
+- [ ] **Öffentliche REST-API** (Issue #513) – das Backend ist intern bereits eine REST-API (FastAPI,
+  ~300 Endpunkte), aber unversioniert, nur mit Sitzungsschlüssel (seit v0.7.12) und auf zufälligem
+  Port. Für Dritte: stabile, versionierte Schnittstelle `/api/v1/…` mit OpenAPI-Doku (entkoppelt von
+  der internen); feste Adresse, standardmäßig nur lokal, optional im Netzwerk; Schreibzugriffe über
+  dieselben Wege wie die Oberfläche (GoBD, Nummernkreise, Signaturen), kein Datenbankzugriff.
+  Einschränkung Desktop-App: nur erreichbar, solange RechnungsFee läuft.
+  - **API-Tokens** mit Recht lesen / schreiben, in den Einstellungen erzeugt, nur einmal angezeigt,
+    danach nur als Hash gespeichert, jederzeit sperrbar.
+  - **Erster Schritt** (DonKeWu, Belege aus paperless-ngx): Kategorien und Buchungen lesen;
+    Eingangsrechnungs-**Entwürfe** mit Beleg und Kategorie je Position anlegen (statt direkter,
+    sofort signierter Journalbuchungen); in der App Sammelaktion „Entwürfe prüfen und finalisieren“
+    mit Vorschau.
+  - Danach: Kunden, Artikel, Ausgangsrechnungs-Entwürfe anlegen, Rechnungen und Angebote lesen inkl. PDF.
+- [ ] **MCP-Server** (Issue #429) – Model-Context-Protocol-Server für KI-Assistenten auf Basis der
+  REST-API (gleiche Tokens und Rechte, keine eigenen Endpunkte).
+- [ ] **Konnektoren** auf Basis der REST-API: Zammad und paperless-ngx (#473), Etsy/Onlineshops (#469),
+  hellocash und Kassensysteme (#13, POS). Je Konnektor eigener Umfang, Reihenfolge nach Nachfrage.
+
+---
+
+## 📋 Vor v1.0 – Konto je Zahlung (Issue #162)
+
+Zusammen mit der POS-Anbindung (jede POS-Buchung bucht auf eine bestimmte Kasse), nach v0.8.0.
+Bereits vorhanden (Migration 110): `journal.konto_id`, `konten.datev_kontonummer`; der Bank-Import setzt
+das Konto, der DATEV-Export nutzt dann dessen Nummer als Gegenkonto.
+
+- [ ] Kontowahl bei „Zahlung erfassen“, im Buchungsformular und im CSV-Import statt nur Zahlungsart
+- [ ] Jedes unter Einstellungen → Konten angelegte Konto erscheint automatisch als Zahlungsweg in allen
+  Formularen (Journal, Split, Zahlung erfassen, Buchungsvorlagen, Schnellbuchungen, Filter), ohne
+  Code-Änderung je Anbieter. Grundlage seit v0.7.15: jedes neue Konto bekommt automatisch die nächste
+  freie DATEV-Nummer (`utils/datev_konten.py`), der Export nutzt sie bei jeder Buchung mit Konto
+- [ ] Kassen als Konten (Kontoart `bar`), Mehrfach-Kasse inkl. Kassenbuch/Tagesabschluss je Kasse
+- [ ] weitere Zahlungsdienste (Klarna, Mollie, Stripe) ohne Code-Änderung als Konto anlegbar
+- [ ] DATEV-Gegenkonto immer aus dem Konto; globale `unternehmen.datev_konto_*` danach entfernen
+- [ ] „Privat bezahlt“ (v0.7.12) als Konto-Variante übernehmen
 
 ---
 
@@ -285,6 +555,22 @@ Wenn eine Beta-Funktion sich bei der Testgruppe bewährt hat, wird **nicht der g
 
 ## 💡 Ideen (ohne Zeitplan)
 
+- **E-Rechnungen prüfen** – Community-Wunsch Markus (2026-11-23), Umfang abgestimmt:
+  - **Eigene Rechnungen – Normprüfung in der Testsuite statt je Rechnung:** Das XML entsteht aus
+    Code, ein korrekt erzeugter Fall ist bei jeder Rechnung korrekt. Deshalb jeden Weg durch den
+    Code einmal als Test (Kleinunternehmer, Reverse Charge, ig. Lieferung, Drittland, § 25a, mehrere
+    Steuersätze, Rabatte, Gutschrift, Abschlag mit Abzug, öffentliche Auftraggeber/XRechnung,
+    Einmalkunde) gegen XSD und Schematron (EN 16931, XRechnung KoSIT) prüfen – läuft bei jeder
+    Änderung und jedem Bibliotheks-Update mit. Dazu **Rundlauf-Tests** für die Zuordnung (erzeugen →
+    mit dem eigenen Import wieder einlesen → Feld für Feld vergleichen), weil ein Validator falsch
+    zugeordnete, aber formal gültige Felder nicht findet.
+  - **Eigene Rechnungen – je Rechnung nur Vollständigkeit der Daten** vor dem Finalisieren (fehlt
+    Kundenadresse, USt-IdNr. bei Reverse Charge, eigene Steuernummer …), ohne Validator; Vorbild
+    `zugferd.py::xrechnung_pflicht_fehler()` für öffentliche Auftraggeber.
+  - **Eingangsrechnungen – keine Normprüfung:** Verantwortung für die E-Rechnung liegt beim
+    Lieferanten. Weiter Plausibilität (`utils/rechnungs_parser.py`) und zusätzlich ein Hinweis, wenn
+    eine Pflichtangabe nach § 14 Abs. 4 UStG fehlt, die für den eigenen Vorsteuerabzug zählt.
+
 - **Kalenderansicht** (Issue #198, Folge-Feature) – Vollständige Monatsansicht mit Buchungen, Steuerfristen und Feiertagen. Setzt Steuer-Fristenliste voraus. Größerer Scope, kein fester Zeitplan.
 
 - **Artikel-Varianten** – Varianten eines Artikels (z. B. Größe, Farbe) mit eigenem Preis und Bestand; Auswahl direkt in der Rechnungsposition (Issue #171)
@@ -293,27 +579,22 @@ Wenn eine Beta-Funktion sich bei der Testgruppe bewährt hat, wird **nicht der g
 
 - **Thunderbird-Versand auf weitere Dokumenttypen ausweiten** – bisher nur für Rechnungen umgesetzt (Issue #147); Angebote, Proforma, Aufträge, Mahnungen und Belege laufen weiterhin ausschließlich über SMTP/mailto. Gleiches Muster (`sendeUeberThunderbird()` in `utils/thunderbirdVersand.ts`), nur die jeweilige `handleMail()`-Stelle ergänzen.
 
-- **Mehrere Rechner: neueres Backup beim Start erkennen** (Issue #461, lindesbs) – wer RechnungsFee abwechselnd auf zwei Rechnern nutzt und über die externen Backups abgleicht, soll beim Start erfahren, dass ein anderer Rechner ein neueres Backup geschrieben hat. Skizze: Opt-in-Schalter „Ich nutze RechnungsFee auf mehreren Rechnern“ (Standard aus – gleichzeitiges Arbeiten auf beiden Rechnern würde beim Übernehmen Daten überschreiben); Gerätekennung im Backup-Dateinamen (Rotations-Regex `_EXTERN_BACKUP_RE` anpassen); jeder Rechner merkt sich lokal außerhalb der DB (die mitwandert), welches Backup er zuletzt geschrieben/übernommen hat; Startprüfung der Zielordner (lokal/SMB) nur über Dateinamen, ohne Entschlüsseln; Hinweis „Neueres Backup von <Rechner> – übernehmen?“ über die vorhandene Wiederherstellung mit Neustart und gespeichertem Passwort; Konfliktwarnung, wenn auch lokal seit dem letzten Abgleich gearbeitet wurde (vorher automatisch lokal sichern). Nicht trivial, daher zurückgestellt.
-
 - **§13b-/Reverse-Charge-Kennzeichen für eigene Kategorien** (Issue #459) – die Sonderfall-Behandlung (§13b Abs. 1/2, ig. Erwerb, Einfuhrumsatzsteuer) hängt an `kategorien.ust_sonderfall`, das bisher nur die mitgelieferten Kategorien tragen; selbst angelegte Kategorien (z. B. „Plattformgebühren Airbnb“) werden nur über das SKR-Konto (3123/5923 usw.) erkannt. Auswahlfeld in der Kategorienverwaltung (Schema/API/Formular), Konto-Heuristik bleibt Fallback.
 
 - **Erweiterbare Kontenpläne** – Built-in-Pakete (SKR03 vollständig) und CSV-Import eigener Kontenpläne
 - **LLM-gestützte Felderkennung** – lokales Modell via ollama als Opt-in für bessere OCR-Zuordnung
 - **Fahrtenbuch-App (Android/iOS)** – GPS-Erfassung, GoBD-konform, Export an RechnungsFee
-- **hellocash-Anbindung** – REST-API (Issue #13)
 - **AQBanking als Option** – Kontoumsätze direkt von der Bank abrufen (FinTS/HBCI über AQBanking) als Alternative zum bestehenden CSV-/CAMT-Import; optional, der Datei-Import bleibt. Kein fester Zeitplan.
 - **Docker-Version** – containerisiertes Deployment für Selbst-Hoster (Backend + Frontend als Docker-Image)
 - **Preiskalkulations-Modul** – Kalkulationsblatt pro Artikel/Leistung: Materialkosten, Stundensatz, Gemeinkosten-Aufschlag, Gewinnmarge → kalkulierter Verkaufspreis; Übernahme direkt in Rechnungsposition
 - **Offline-Handbuch** – eingebettetes Handbuch direkt in der App (Tauri-Webview oder lokale HTML-Seiten); kein Internetzugang nötig; synchronisiert mit der installierten Version
 - **Eigene PDF-Rechnungsvorlagen hochladen** (Issue #383) – setzt einen Umbau der PDF-Erzeugung von imperativem fpdf2-Zeichnen auf eine echte Template-Engine (z. B. HTML/CSS + Jinja + WeasyPrint) voraus; erst danach ist ein Upload-Feature mit Variablenliste sinnvoll möglich. Bis dahin: Wunschvorlagen werden auf Zuruf einzeln in der bestehenden fpdf2-Struktur nachgebaut.
 
-- **Vollständige BWA: Betriebswirtschaftliche Auswertung** – Erweiterung des Cockpits um Vorjahresvergleich als zweite Spalte (aktueller Monat / Quartal / Jahr vs. Vorjahresperiode), Exportfunktion als PDF im klassischen BWA-Format; für Nutzer die monatlich mit Steuerberater oder Bank kommunizieren (Issue #232)
+- **Vollständige BWA: Betriebswirtschaftliche Auswertung** – Erweiterung des Cockpits um Vorjahresvergleich als zweite Spalte (aktueller Monat / Quartal / Jahr vs. Vorjahresperiode), Exportfunktion als PDF im klassischen BWA-Format; für Nutzer die monatlich mit Steuerberater oder Bank kommunizieren (Issue #232, erneut gewünscht in #579 für Bank/Vermieter). Gliederung wie die Kurzfristige Erfolgsrechnung: Gesamtleistung → Rohertrag → Kostenarten (Personal, Raum, Versicherungen/Beiträge, Kfz, Werbung/Reisen, AfA, Instandhaltung, sonstige) → Betriebsergebnis → Zinsen → vorläufiges Ergebnis; Spalten Zeitraum + kumuliert, je mit Vorjahr und % der Gesamtleistung; Basis EÜR-Zuordnung (Ist-Prinzip, ohne Bestände). Community-Umfrage November 2026: 15 % der Stimmen.
 
 - **Konfigurierbarer Speicherort für archivierte Original-PDFs** (Issue #390) – Dateiname nach Rechnungsnummer statt interner DB-ID (z. B. `RE-260103_42.pdf`) ist seit v0.6.12 erledigt. Offen bleibt: selbst wählbarer Speicherort statt fest `uploads/rechnungen/` im Profil-Datenordner. Setzt eine Lösung für bereits archivierte Bestandsdateien voraus (alte Pfade bleiben in `rechnung.original_pdf_pfad` referenziert).
 
 - **Zeiterfassungssystem** (Issue #395) – optional aktivierbares Zeiterfassungs-Modul mit eigenem Dashboard: Start/Stopp-Zeiterfassung, Zuordnung zu Kunde (idealerweise Projekt), Notizen/Tätigkeitsbeschreibung pro Eintrag; am Periodenende unberechnete Zeiten pro Kunde auswerten und direkt in eine Rechnung mit Stunden-/Projekt-Aufschlüsselung überführen. Größerer Scope (eigenes Datenmodell für Zeiteinträge/Projekte, neue Seite, Rechnungs-Workflow-Integration), kein fester Zeitplan.
-
-- **GbR / Personengesellschaften: Gesellschafter + Gewinnverteilung** (Issue #402) – Stammdatenbereich je Gesellschafter (Name, Beteiligungsquote, Gewinn-/Verlustverteilungsquote getrennt geführt, Gültigkeit je Wirtschaftsjahr, Zuordnung von Privateinlagen/-entnahmen); darauf aufbauend eine Jahresauswertung (EÜR-Gewinn der Gesellschaft, Gewinn-/Verlustanteil je Gesellschafter, Privateinlagen/-entnahmen je Gesellschafter, steuerlicher Ergebnisanteil) als Vorarbeit für die gesonderte und einheitliche Feststellung – keine ELSTER-Übermittlung nötig, reine Berechnung/Auswertung reicht laut Melder. Kein kleines Formularfeld: Buchhaltung/Rechnungen/EÜR laufen unternehmens- bzw. tätigkeitsbezogen und damit unabhängig von der Rechtsform – eine GbR kann RechnungsFee für den Gesamtbetrieb also schon heute nutzen. Es fehlt aber die Ebene darunter: die Aufteilung des bereits ermittelten Gesamtgewinns auf mehrere Personen. `unternehmen` ist als Singleton angelegt und Privatentnahme/-einlage laufen rein kategorienbasiert ohne Personenbezug (Anlage EKS ist zudem ein reines Einzelpersonen-Zusatzformular für Transferleistungsempfänger, damit für GbRs ohnehin irrelevant) – „Gesellschafter" wäre eine neue Dimension quer durch Stammdaten und Auswertung. Später denkbar: Sonderbetriebseinnahmen/-ausgaben, Sonderbetriebsvermögen, Ergänzungsrechnungen. Zurückgestellt bis sich zeigt, wie groß die Nachfrage über den einen Melder hinaus ist.
 
 - **Abschlagsrechnungen: eigener PDF-Abzugs-Block + ZUGFeRD BT-113** (Folge-Issue nach v0.7.0) –
   aktuell erscheint der Abzug einer verrechneten Abschlagsrechnung als normale (read-only)
@@ -324,7 +605,6 @@ Wenn eine Beta-Funktion sich bei der Testgruppe bewährt hat, wird **nicht der g
 
 - **Sammelposten / Sammelabschreibung (§6 Abs. 2a EStG)** – Wahlrecht für bewegliche Wirtschaftsgüter zwischen 250 € und 1.000 € netto: Pool pro Wirtschaftsjahr, pauschale Auflösung über 5 Jahre à 20 % (Anlage EÜR Zeile 37, Hilfsblatt Zeilen 63–81). Braucht eigene mehrjährige Pool-Verwaltung (ähnlich Anlagenverzeichnis, aber pro Jahrgang statt pro Einzelgut) – deutlich aufwändiger als die übrige EÜR/AVEÜR-Logik. Zurückgestellt bis explizit nachgefragt (Issue #265, Diskussion 2026-07).
 
-- **MCP-Server** (Issue #429) – eigener Model-Context-Protocol-Server, der die Backend-API (Rechnung erstellen, Zahlung erfassen, Journal abfragen etc.) als Tools für KI-Assistenten (z. B. Claude) exponiert. Vorschlag bisher sehr knapp, kein konkreter Anwendungsfall genannt – Rückfrage im Issue gestellt, Umfang/Priorität noch unklar.
 
 - **Bestellwesen (Einkauf)** – Spiegelbild zu Angebot/Auftrag auf der Lieferantenseite, als
   Schalter unter Funktionen: Bestellung an Lieferanten als eigener Dokumenttyp (Nummernkreis z. B.
@@ -342,11 +622,3 @@ Wenn eine Beta-Funktion sich bei der Testgruppe bewährt hat, wird **nicht der g
   gibt die Seriennummer wieder frei; passt zu §25a (Gebrauchtwarenhandel).
   Offen: nur Rückverfolgung oder auch Garantiefristen mit Ablauf und Erinnerung?
 
-- **Öffentliche REST-API** – das Backend ist intern bereits eine REST-API (FastAPI, ~300 Endpunkte),
-  aber unversioniert, ohne Anmeldung und auf zufälligem Port. Für Dritte nötig: stabile, versionierte
-  Schnittstelle `/api/v1/…` mit OpenAPI-Doku (entkoppelt von der internen), API-Tokens mit Rechten
-  (lesen / schreiben), in den Einstellungen erzeug- und widerrufbar; feste Adresse, standardmäßig
-  nur lokal, optional im Netzwerk; Schreibzugriffe über dieselben Wege wie die Oberfläche (GoBD,
-  Nummernkreise, Signaturen). Einschränkung Desktop-App: nur erreichbar, solange RechnungsFee läuft.
-  **Grundlage für MCP-Server (#429) und hellocash-Anbindung (#13)**, statt dass beide eigene Wege gehen.
-  Offen: Hauptzweck (Shop legt Rechnungen an, eigene Skripte/Auswertungen, Anbindung anderer Programme)?

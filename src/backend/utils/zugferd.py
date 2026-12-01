@@ -10,8 +10,11 @@ Nur für Ausgangsrechnungen (typ='ausgang'), nicht für Entwürfe oder storniert
 
 import base64
 from decimal import Decimal
+from pathlib import Path
+from typing import Optional
 
 from database.connection import APP_DATA_DIR
+from utils.dokument_adressen import adressfeld_adresse, empfaenger_email, name_fuer_adresse
 
 # UN/ECE Rec 20 Einheitencodes
 _EINHEIT_CODE: dict[str, str] = {
@@ -38,9 +41,52 @@ def _d(wert) -> Decimal:
     return Decimal(str(wert)).quantize(Decimal("0.01"))
 
 
+def _eur(wert) -> str:
+    """Betrag für Freitext (BT-22): 1.234,56 EUR."""
+    return f"{_d(wert):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".") + " EUR"
+
+
 def _ust_satz(satz: Decimal) -> Decimal:
     """19.00 → 19, 7.00 → 7, 5.50 → 5.50 – normalize() ist sicher für kleine Prozentwerte."""
     return Decimal(str(satz)).quantize(Decimal("0.01")).normalize()
+
+
+def _rabatt_text(rechnung) -> str:
+    prozent = getattr(rechnung, "rabatt_prozent", None) or Decimal("0")
+    if prozent and not getattr(rechnung, "rabatt_betrag", None):
+        return f"Rabatt {format(Decimal(str(prozent)).normalize(), 'f').replace('.', ',')} %"  # 10 statt 1E+1
+    return "Rabatt"
+
+
+def _rabatt_je_satz(rechnung, steuern: dict, abzuege: list[dict]) -> dict[str, tuple[Decimal, Decimal]]:
+    """Rechnungsrabatt je Steuersatz als (Netto, USt) – Differenz zwischen den Positionssummen und
+    den gespeicherten Summen der Rechnung, anteilig nach Netto verteilt, Rest auf den größten Satz.
+    So stimmt die XML auf den Cent mit PDF und Buchhaltung überein. Leer ohne Rabatt."""
+    if not (getattr(rechnung, "rabatt_prozent", None) or getattr(rechnung, "rabatt_betrag", None)):
+        return {}
+    if not steuern:
+        return {}
+    abz_netto = sum((Decimal(str(a["netto"])) for a in abzuege), Decimal("0"))
+    abz_ust = sum((Decimal(str(a["ust"])) for a in abzuege), Decimal("0"))
+    ziel_netto = Decimal(str(rechnung.netto_gesamt or 0)) + abz_netto
+    ziel_ust = Decimal(str(rechnung.ust_gesamt or 0)) + abz_ust
+    summe_netto = sum((e["basis"] for e in steuern.values()), Decimal("0"))
+    summe_ust = sum((e["betrag"] for e in steuern.values()), Decimal("0"))
+    rabatt_netto = _d(summe_netto - ziel_netto)
+    rabatt_ust = _d(summe_ust - ziel_ust)
+    if not rabatt_netto and not rabatt_ust:
+        return {}
+    keys = sorted(steuern, key=lambda k: abs(steuern[k]["basis"]), reverse=True)
+    ergebnis: dict[str, tuple[Decimal, Decimal]] = {}
+    for k in keys[1:]:
+        anteil = steuern[k]["basis"] / summe_netto if summe_netto else Decimal("0")
+        ust_anteil = steuern[k]["betrag"] / summe_ust if summe_ust else Decimal("0")
+        ergebnis[k] = (_d(rabatt_netto * anteil), _d(rabatt_ust * ust_anteil))
+    ergebnis[keys[0]] = (
+        rabatt_netto - sum((n for n, _ in ergebnis.values()), Decimal("0")),
+        rabatt_ust - sum((u for _, u in ergebnis.values()), Decimal("0")),
+    )
+    return {k: v for k, v in ergebnis.items() if v[0] or v[1]}
 
 
 def _kunde_name(kunde) -> str:
@@ -60,12 +106,18 @@ _SONDERFALL_KATEGORIE = {
 }
 
 
-def _sonderfall(rechnung) -> tuple[str, str, str] | None:
+def _sonderfall(rechnung, unternehmen: dict | None = None) -> tuple[str, str | None, str] | None:
     """(Kategorie, Befreiungsgrund-Code, Befreiungsgrund-Text) des Rechnungs-Sonderfalls oder None.
     Die Flags schließen sich im Formular gegenseitig aus."""
     for flag, werte in _SONDERFALL_KATEGORIE.items():
         if getattr(rechnung, flag, False):
             return werte
+    # Issue #492: steuerfreie Leistung nach § 4 UStG → Kategorie E mit Befreiungsgrund als Text
+    # (BT-120); ein BT-121-Code ist bei E nicht Pflicht und für § 4 Nr. 14/21 nicht eindeutig
+    if getattr(rechnung, "steuerfrei_4", False):
+        from utils.pdf_rechnung_base import steuerfrei_4_hinweis
+        text = steuerfrei_4_hinweis((unternehmen or {}).get("steuerbefreiung_4")).rstrip(".")
+        return ("E", None, text)
     return None
 
 
@@ -75,6 +127,59 @@ def _steuerkategorie(ust_satz: Decimal, ist_kleinunternehmer: bool, sonderfall=N
     if sonderfall:
         return sonderfall[0]
     return "E" if ist_kleinunternehmer else "Z"
+
+
+def ist_oeffentlicher_auftraggeber(rechnung) -> bool:
+    """Issue #530: Rechnung an einen öffentlichen Auftraggeber – dann ist die XRechnung-XML das
+    Original und die PDF nur Sichtkopie."""
+    kunde = getattr(rechnung, "kunde", None)
+    return bool(kunde is not None and getattr(kunde, "oeffentlicher_auftraggeber", False))
+
+
+def xrechnung_pflicht_fehler(rechnung, unternehmen: dict) -> list[str]:
+    """Issue #530: Angaben, ohne die ein Rechnungsportal öffentlicher Auftraggeber die XRechnung
+    ablehnt (BR-DE-1 Zahlungsanweisung, BR-DE-6/7 Kontakt Verkäufer, BT-10 Leitweg-ID,
+    BT-49 elektronische Adresse des Käufers). Leer = alles da; nur für öffentliche Auftraggeber."""
+    if not ist_oeffentlicher_auftraggeber(rechnung):
+        return []
+    from utils.leitweg_id import leitweg_id_fehler
+    fehlend = []
+    if not (unternehmen.get("telefon") or "").strip():
+        fehlend.append("Telefon in den Unternehmensdaten")
+    if not (unternehmen.get("email") or "").strip():
+        fehlend.append("E-Mail in den Unternehmensdaten")
+    if not (unternehmen.get("iban") or "").strip():
+        fehlend.append("IBAN in den Unternehmensdaten")
+    if leitweg_id_fehler(rechnung.kunde.leitweg_id):
+        fehlend.append("gültige Leitweg-ID beim Kunden")
+    if not empfaenger_email(rechnung):
+        fehlend.append("E-Mail-Adresse beim Kunden")
+    return fehlend
+
+
+_RESERVIERTE_XML_NAMEN ={"xrechnung.xml", "factur-x.xml", "zugferd-invoice.xml", "order-x.xml"}
+
+
+def _zugferd_anhang_dateien(rechnung) -> list[tuple]:
+    """Vorhandene ZUGFeRD-Anhänge als (anhang, pfad, dateiname) – Dateinamen eindeutig, damit
+    XML-Verweis (#ef=) und eingebettete PDF-Datei zusammenpassen (Issue #527)."""
+    ergebnis = []
+    vergeben: set[str] = set()
+    for anhang in getattr(rechnung, "zugferd_anhaenge", []):
+        beleg = anhang.beleg
+        pfad = APP_DATA_DIR / "uploads" / beleg.dateiname
+        if not pfad.exists():
+            continue
+        name = Path(beleg.original_name or beleg.dateiname).name or "anhang"
+        stamm, endung = Path(name).stem, Path(name).suffix
+        n = 1
+        # Namen der Rechnungs-XML selbst sind reserviert (facturx würde den Anhang sonst verwerfen)
+        while name.lower() in vergeben or name.lower() in _RESERVIERTE_XML_NAMEN:
+            n += 1
+            name = f"{stamm}-{n}{endung}"
+        vergeben.add(name.lower())
+        ergebnis.append((anhang, pfad, name))
+    return ergebnis
 
 
 def generate_zugferd_xml(rechnung, unternehmen: dict) -> bytes:
@@ -98,7 +203,7 @@ def generate_zugferd_xml(rechnung, unternehmen: dict) -> bytes:
         raise ValueError(f"ZUGFeRD-Pflichtfelder in Unternehmensdaten fehlen: {', '.join(_fehlend)}")
 
     from drafthorse.models.document import Document
-    from drafthorse.models.accounting import ApplicableTradeTax
+    from drafthorse.models.accounting import ApplicableTradeTax, CategoryTradeTax, TradeAllowanceCharge
     from drafthorse.models.note import IncludedNote
     from drafthorse.models.trade import LineItem
     from drafthorse.models.party import TaxRegistration
@@ -106,7 +211,7 @@ def generate_zugferd_xml(rechnung, unternehmen: dict) -> bytes:
     from drafthorse.models.references import AdditionalReferencedDocument
 
     ist_ku = unternehmen.get("ist_kleinunternehmer", False)
-    sonderfall = _sonderfall(rechnung)
+    sonderfall = _sonderfall(rechnung, unternehmen)
     # Kategorie O (nicht steuerbar): die Rechnung darf keine USt-IdNr. von Verkäufer oder Käufer
     # enthalten (BR-O-02) und die Positionen keinen Steuersatz (BR-O-05)
     ist_nicht_steuerbar = bool(sonderfall and sonderfall[0] == "O")
@@ -167,17 +272,24 @@ def generate_zugferd_xml(rechnung, unternehmen: dict) -> bytes:
     buyer = doc.trade.agreement.buyer
     if rechnung.kunde:
         k = rechnung.kunde
-        buyer.name = _kunde_name(k)
-        if k.strasse:
-            buyer.address.line_one = f"{k.strasse} {k.hausnummer or ''}".strip()
-        if k.plz:
-            buyer.address.postcode = k.plz
-        if k.ort:
-            buyer.address.city_name = k.ort
-        buyer.address.country_id = k.land or "DE"
+        # Issue #495: gewählte Rechnungsadresse (Filiale) statt Stammanschrift; Name wie im PDF –
+        # eigener Name/Firma der Adresse, sonst der Kunde
+        anschrift = adressfeld_adresse(rechnung) or k
+        kaeufer_name = name_fuer_adresse(anschrift, k) if anschrift is not k else _kunde_name(k)
+        buyer.name = kaeufer_name
+        if anschrift.strasse:
+            buyer.address.line_one = f"{anschrift.strasse} {anschrift.hausnummer or ''}".strip()
+        if anschrift is not k and (anschrift.bezeichnung or "").strip():
+            buyer.address.line_two = anschrift.bezeichnung.strip()
+        if anschrift.plz:
+            buyer.address.postcode = anschrift.plz
+        if anschrift.ort:
+            buyer.address.city_name = anschrift.ort
+        buyer.address.country_id = anschrift.land or "DE"
         # BT-49: Elektronische Adresse des Käufers (empfohlen)
-        if hasattr(k, "email") and k.email:
-            buyer.electronic_address.uri_ID = ("EM", k.email)
+        mail = empfaenger_email(rechnung)
+        if mail:
+            buyer.electronic_address.uri_ID = ("EM", mail)
         # BT-48: USt-IdNr. des Käufers - Pflicht bei Reverse Charge und ig. Lieferung (BR-AE-02,
         # BR-IC-02), bei Kategorie O dagegen verboten (BR-O-02) (Issue #467)
         if getattr(k, "ust_idnr", None) and k.ust_idnr.strip() and not ist_nicht_steuerbar:
@@ -185,20 +297,20 @@ def generate_zugferd_xml(rechnung, unternehmen: dict) -> bytes:
             reg.id = ("VA", k.ust_idnr.strip().replace(" ", ""))
             buyer.tax_registrations.add(reg)
     else:
-        buyer.name = rechnung.partner_freitext or "Kunde"
+        kaeufer_name = rechnung.partner_freitext or "Kunde"
+        buyer.name = kaeufer_name
 
     # BT-80: Lieferland - Pflicht bei ig. Lieferung (BR-IC-12); XRechnung verlangt dann die
     # vollständige Lieferanschrift (BR-DE-10/11: Ort, PLZ). Lieferadresse vor Kundenadresse.
-    if sonderfall and sonderfall[0] == "K":
-        lieferadresse = next(
-            (la for la in (rechnung.kunde.lieferadressen if rechnung.kunde else [])
-             if la.id == getattr(rechnung, "lieferadresse_id", None)),
-            None,
-        )
+    # Issue #495: abweichende Lieferadresse auch ohne ig. Lieferung als Lieferanschrift (BG-15)
+    lieferadresse = getattr(rechnung, "lieferadresse", None) if rechnung.kunde else None
+    if (sonderfall and sonderfall[0] == "K") or lieferadresse is not None:
         quelle = lieferadresse or rechnung.kunde
         ship_to = doc.trade.delivery.ship_to
         if quelle is not None:
-            ship_to.name = getattr(quelle, "firmenname", None) or buyer.name
+            # Als Text – buyer.name liefert ein drafthorse-Element, das sich nicht erneut zuweisen lässt
+            ship_to.name = (getattr(quelle, "firmenname", None) or (getattr(quelle, "name", None) or "").strip()
+                            or kaeufer_name)
             if quelle.strasse:
                 ship_to.address.line_one = f"{quelle.strasse} {quelle.hausnummer or ''}".strip()
             if quelle.plz:
@@ -207,15 +319,18 @@ def generate_zugferd_xml(rechnung, unternehmen: dict) -> bytes:
                 ship_to.address.city_name = quelle.ort
             ship_to.address.country_id = quelle.land or "DE"
         elif rechnung.partner_land:
-            ship_to.name = buyer.name
+            ship_to.name = kaeufer_name
             if rechnung.partner_plz:
                 ship_to.address.postcode = rechnung.partner_plz
             if rechnung.partner_ort:
                 ship_to.address.city_name = rechnung.partner_ort
             ship_to.address.country_id = rechnung.partner_land
 
-    # BuyerReference (XRechnung-Pflichtfeld: Kundennummer oder Rechnungsnummer)
-    if rechnung.kunde and rechnung.kunde.kundennummer:
+    # BuyerReference (XRechnung-Pflichtfeld: Kundennummer oder Rechnungsnummer) – bei öffentlichen
+    # Auftraggebern die Leitweg-ID, über die das Rechnungsportal die Rechnung zustellt (Issue #530)
+    if ist_oeffentlicher_auftraggeber(rechnung) and rechnung.kunde.leitweg_id:
+        doc.trade.agreement.buyer_reference = rechnung.kunde.leitweg_id
+    elif rechnung.kunde and rechnung.kunde.kundennummer:
         doc.trade.agreement.buyer_reference = rechnung.kunde.kundennummer
     else:
         doc.trade.agreement.buyer_reference = rechnung.rechnungsnummer or str(rechnung.id)
@@ -240,19 +355,20 @@ def generate_zugferd_xml(rechnung, unternehmen: dict) -> bytes:
     # Werden als AdditionalReferencedDocument mit eingebettetem Base64-Anhang in die
     # PDF/A-3 aufgenommen (Issue #383) - TypeCode 916 ("Referenced document") ist die in
     # ZUGFeRD/Factur-X übliche Kennung für generische Anhänge ohne eigenen Beleg-Typ.
-    for anhang in getattr(rechnung, "zugferd_anhaenge", []):
+    # Issue #527: zusätzlich als eigene Datei im PDF-Container (Büroklammer im PDF-Viewer) –
+    # URIID "#ef=<Dateiname>" verweist nach Factur-X-Konvention auf diese eingebettete Datei.
+    # Die Base64-Kopie bleibt, weil viele Empfänger (XRechnung/ERP) nur die XML auslesen.
+    for anhang, pfad, dateiname in _zugferd_anhang_dateien(rechnung):
         beleg = anhang.beleg
-        pfad = APP_DATA_DIR / "uploads" / beleg.dateiname
-        if not pfad.exists():
-            continue
         ref_doc = AdditionalReferencedDocument()
         ref_doc.issuer_assigned_id = str(anhang.id)
+        ref_doc.uri_id = f"#ef={dateiname}"
         ref_doc.type_code._text = "916"
         ref_doc.name = anhang.bezeichnung or beleg.original_name
         inhalt_b64 = base64.b64encode(pfad.read_bytes()).decode("ascii")
         ref_doc.attached_object = (
             beleg.mime_type or "application/octet-stream",
-            beleg.original_name,
+            dateiname,
             inhalt_b64,
         )
         doc.trade.agreement.additional_references.add(ref_doc)
@@ -286,6 +402,9 @@ def generate_zugferd_xml(rechnung, unternehmen: dict) -> bytes:
         pm = PaymentMeans()
         pm.type_code._text = "58"
         pm.payee_account.iban = unternehmen["iban"]
+        # Issue #604: Kontoinhaber (BT-85) nur, wenn unter Einstellungen → Konten gepflegt
+        if (unternehmen.get("kontoinhaber") or "").strip():
+            pm.payee_account.account_name = unternehmen["kontoinhaber"].strip()
         if unternehmen.get("bic"):
             pm.payee_institution.bic = unternehmen["bic"]
         doc.trade.settlement.payment_means.add(pm)
@@ -303,7 +422,30 @@ def generate_zugferd_xml(rechnung, unternehmen: dict) -> bytes:
     # brutto - ust_betrag ergibt daher die korrekte Netto-Positionssumme, unabhängig
     # vom eingabemodus (netto/brutto) - direkt pos.netto als Zeilensumme zu verwenden
     # ignorierte Menge und Rabatt komplett (Issue #389).
-    for pos in sorted(rechnung.positionen, key=lambda p: p.position_nr):
+    # Issue #600: Schlussrechnung - die Positionen bilden die GESAMTE Leistung ab, die verrechneten
+    # Abschlagsrechnungen gehen als Vorauszahlung in BT-113 (brutto) statt als negative Zeile.
+    # BT-113 kann die darin enthaltene Steuer nicht aufschlüsseln; § 14 Abs. 5 Satz 2 UStG verlangt
+    # aber Entgelt und Steuerbetrag je Abschlag - deshalb zusätzlich die Aufstellung als
+    # Bemerkung (BT-22) und, bei genau einem Abschlag, der Verweis auf ihn (BG-3, in CII nur 0..1).
+    from utils.pdf_rechnung_base import abschlag_abzuege, ist_abschlag_abzug
+    abzuege = abschlag_abzuege(rechnung.positionen)
+    leistung_positionen = [p for p in rechnung.positionen if not ist_abschlag_abzug(p)]
+    if abzuege:
+        note = IncludedNote()
+        note.subject_code._text = "AAI"
+        note.content._text = "Abzüglich bereits gezahlter Abschlagsrechnungen: " + "; ".join(
+            f"{a['bezeichnung']}: netto {_eur(a['netto'])}"
+            + "".join(f", USt {str(_ust_satz(s)).replace('.', ',')} % {_eur(u)}" for s, u in a["ust_je_satz"])
+            + f", brutto {_eur(a['brutto'])}"
+            for a in abzuege
+        )
+        doc.header.notes.add(note)
+        if len(abzuege) == 1 and abzuege[0]["nummer"] and abzuege[0]["datum"]:
+            ref = doc.trade.settlement.invoice_referenced_document
+            ref.issuer_assigned_id = abzuege[0]["nummer"]
+            ref.issue_date_time = abzuege[0]["datum"]
+
+    for pos in sorted(leistung_positionen, key=lambda p: p.position_nr):
         li = LineItem()
         li.document.line_id._text = str(pos.position_nr)
         li.product.name = pos.beschreibung or "-"
@@ -325,6 +467,12 @@ def generate_zugferd_xml(rechnung, unternehmen: dict) -> bytes:
         if not ist_nicht_steuerbar:  # BR-O-05: bei O kein Steuersatz
             li.settlement.trade_tax.rate_applicable_percent = _ust_satz(pos.ust_satz)
 
+        # Issue #594: Leistungsdatum der Position als Leistungszeitraum der Zeile (BT-134/BT-135,
+        # Beginn = Ende) - nur wenn die Position ein eigenes Datum hat
+        if getattr(pos, "leistungsdatum", None):
+            li.settlement.period.start._value = pos.leistungsdatum
+            li.settlement.period.end._value = pos.leistungsdatum
+
         # Zeilensumme (BT-131) – Menge x Einzelpreis, nach Rabatt
         li.settlement.monetary_summation.total_amount = netto_gesamt
 
@@ -332,12 +480,35 @@ def generate_zugferd_xml(rechnung, unternehmen: dict) -> bytes:
 
     # ── Steuer-Zusammenfassung (pro USt-Satz) ─────────────────────────────────
     steuern: dict[str, dict] = {}
-    for pos in rechnung.positionen:
+    for pos in leistung_positionen:
         key = str(pos.ust_satz)
         if key not in steuern:
             steuern[key] = {"satz": pos.ust_satz, "basis": Decimal("0"), "betrag": Decimal("0")}
         steuern[key]["basis"] += _d(pos.brutto or 0) - _d(pos.ust_betrag or 0)
         steuern[key]["betrag"] += _d(pos.ust_betrag or 0)
+
+    # ── Rechnungsrabatt als Abschlag auf Belegebene (BG-20) ────────────────────
+    # Bisher fehlte der Rabatt in der XML ganz: Positionen und Summen ohne Rabatt, die E-Rechnung
+    # wich vom PDF und vom gespeicherten Betrag ab. Je Steuersatz ein Abschlag; Höhe so, dass die
+    # Summen exakt den gespeicherten Werten der Rechnung entsprechen (Leistung nach Rabatt =
+    # gespeicherte Summe + verrechnete Abschläge, die vom Rabatt ausgenommen sind).
+    rabatt_je_satz = _rabatt_je_satz(rechnung, steuern, abzuege)
+    for key, (r_netto, r_ust) in rabatt_je_satz.items():
+        steuern[key]["basis"] -= r_netto
+        steuern[key]["betrag"] -= r_ust
+        ac = TradeAllowanceCharge()
+        ac.indicator = False
+        ac.actual_amount = _d(r_netto)
+        ac.reason_code = "95"  # UNTDID 5189: Discount
+        ac.reason = _rabatt_text(rechnung)
+        kategorie = _steuerkategorie(steuern[key]["satz"], ist_ku, sonderfall)
+        cat = CategoryTradeTax()
+        cat.type_code = "VAT"
+        cat.category_code = kategorie
+        if kategorie != "O":  # BR-O-06: Abschlag „nicht steuerbar“ ohne Steuersatz
+            cat.rate_applicable_percent = _ust_satz(steuern[key]["satz"])
+        ac.trade_tax.add(cat)
+        doc.trade.settlement.allowance_charge.add(ac)
 
     for eintrag in steuern.values():
         tax = ApplicableTradeTax()
@@ -350,7 +521,8 @@ def generate_zugferd_xml(rechnung, unternehmen: dict) -> bytes:
         tax.basis_amount = _d(eintrag["basis"])
         tax.calculated_amount = _d(eintrag["betrag"])
         if sonderfall and kategorie == sonderfall[0]:
-            tax.exemption_reason_code = sonderfall[1]
+            if sonderfall[1]:
+                tax.exemption_reason_code = sonderfall[1]
             tax.exemption_reason = sonderfall[2]
         elif ist_ku and eintrag["satz"] == 0:
             tax.exemption_reason = "Umsatzsteuerbefreiung gemäß §19 UStG"
@@ -358,16 +530,19 @@ def generate_zugferd_xml(rechnung, unternehmen: dict) -> bytes:
 
     # ── Gesamtsummen ──────────────────────────────────────────────────────────
     # BR-CO-10/BR-CO-14: aus Positionen berechnen, nicht DB-Summen verwenden
-    line_total = sum(e["basis"]  for e in steuern.values())
+    allowance_total = sum((n for n, _ in rabatt_je_satz.values()), Decimal("0"))
+    tax_basis_total = sum(e["basis"]  for e in steuern.values())  # nach Rabatt
+    line_total = tax_basis_total + allowance_total                  # Summe der Positionen
     tax_total  = sum(e["betrag"] for e in steuern.values())
-    grand_total = line_total + tax_total
-    prepaid     = rechnung.bezahlt_betrag or Decimal("0")
+    grand_total = tax_basis_total + tax_total
+    # bereits auf diese Rechnung gezahlt + verrechnete Abschlagsrechnungen (Issue #600)
+    prepaid     = (rechnung.bezahlt_betrag or Decimal("0")) + sum((a["brutto"] for a in abzuege), Decimal("0"))
 
     ms = doc.trade.settlement.monetary_summation
     ms.line_total      = _d(line_total)
     ms.charge_total    = Decimal("0.00")
-    ms.allowance_total = Decimal("0.00")
-    ms.tax_basis_total = _d(line_total)
+    ms.allowance_total = _d(allowance_total)
+    ms.tax_basis_total = _d(tax_basis_total)
     ms.tax_total       = (_d(tax_total), "EUR")
     ms.grand_total     = _d(grand_total)
     ms.prepaid_total   = _d(prepaid)
@@ -400,8 +575,18 @@ def generate_zugferd_xml(rechnung, unternehmen: dict) -> bytes:
     return xml
 
 
-def generate_zugferd_pdf(rechnung, unternehmen: dict) -> bytes:
-    """Erzeugt ein ZUGFeRD PDF/A-3 – normales PDF + eingebettetes XRechnung-XML."""
+def generate_zugferd_pdf(rechnung, unternehmen: dict, ist_netto: bool = True,
+                         vorlage: Optional[int] = None) -> bytes:
+    """Erzeugt ein ZUGFeRD PDF/A-3 – normales PDF + eingebettetes XRechnung-XML.
+
+    vorlage: PDF-Vorlage für das sichtbare PDF; None = unternehmen["pdf_vorlage"]. Bis
+    Issue #556 war hier fest die Standard-Vorlage verdrahtet – mit ZUGFeRD wechselte eine
+    Rechnung in der Vorlage „Sandra grün“ beim Finalisieren ins Standardlayout.
+
+    ist_netto: Erfassungsmodus der Rechnung (rechnung.eingabemodus, Issue #332) - bestimmt nur,
+    wie das sichtbare PDF den gespeicherten Einzelpreis liest. Bisher fest Netto, deshalb hing
+    die ZUGFeRD-Auslösung versehentlich am Netto-Modus (Issue #534). Die XML ist unabhängig
+    vom Modus (Positionssummen aus brutto - ust_betrag, Issue #389)."""
     # saxonche ist Top-Level-Import in facturx aber wird nur für XSD/Schematron-Validierung
     # gebraucht – wir nutzen check_xsd=False, check_schematron=False. Falls saxonche im
     # PyInstaller-Build nicht korrekt gebündelt ist, Stub eintragen damit der Import nicht fehlschlägt.
@@ -415,10 +600,14 @@ def generate_zugferd_pdf(rechnung, unternehmen: dict) -> bytes:
     import facturx
     import facturx.facturx as _fx
     from utils.pdf_rechnung import generate_rechnung_pdf
+    from utils.pdf_rechnung_vorlage1 import generate_rechnung_pdf_vorlage1
 
+    if vorlage is None:
+        vorlage = int(unternehmen.get("pdf_vorlage") or 0)
     # sRGB-OutputIntent für PDF/A-3-Konformität
-    pdf_bytes = generate_rechnung_pdf(rechnung, unternehmen, ist_kopie=False, ist_entwurf=False,
-                                      mit_output_intent=True)
+    erzeuge = generate_rechnung_pdf_vorlage1 if vorlage == 1 else generate_rechnung_pdf
+    pdf_bytes = erzeuge(rechnung, unternehmen, ist_kopie=False, ist_entwurf=False,
+                        mit_output_intent=True, ist_netto=ist_netto)
     xml_bytes = generate_zugferd_xml(rechnung, unternehmen)
 
     # XRechnung-Profil in facturx registrieren (einmalig; idempotent)
@@ -449,6 +638,15 @@ def generate_zugferd_pdf(rechnung, unternehmen: dict) -> bytes:
             check_schematron=False,
             xmp_compression=False,
             afrelationship="alternative",
+            # Issue #527: rechnungsbegleitende Dokumente auch als eigene Dateien im Container
+            attachments={
+                dateiname: {
+                    "filedata": pfad.read_bytes(),
+                    "description": anhang.bezeichnung or anhang.beleg.original_name or dateiname,
+                    "afrelationship": "supplement",
+                }
+                for anhang, pfad, dateiname in _zugferd_anhang_dateien(rechnung)
+            } or None,
         )
         with open(tmp.name, "rb") as f:
             result = f.read()

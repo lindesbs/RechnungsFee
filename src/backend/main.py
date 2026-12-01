@@ -3,15 +3,18 @@ import logging.handlers
 import os
 import re
 import sqlite3
+import sys
 import threading
 from datetime import datetime
 from pathlib import Path
 
+from pydantic import BaseModel
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
 from database.connection import Base, engine, SessionLocal, DB_PATH, APP_DATA_DIR
+from utils import geheimnisse
 
 # ── Backend-Datei-Logging ─────────────────────────────────────────────────────
 # Logs landen neben der DB unter APP_DATA_DIR/logs/backend.log (max. 5 MB × 3)
@@ -31,12 +34,27 @@ _log_handler.setFormatter(logging.Formatter(
 logging.root.setLevel(logging.INFO)
 logging.root.addHandler(_log_handler)
 # ─────────────────────────────────────────────────────────────────────────────
-from database.seed import run_all_seeds
-from api import unternehmen, konten, kategorien, setup, journal, kunden, lieferanten, tagesabschluss, nummernkreise, export, rechnungen, backup, artikel, artikel_gruppen, ust_saetze, pdf_vorlagen, eks, system, ustva, zm, euer, dokumentenpakete, mail, wiederkehrend, buchungsvorlagen, anlageverzeichnis, datev, anlage_s, anlage_g, fristen_api, guv, bank_templates, bank_import, auto_filter, forderungen, cockpit, datenmigration, kontenuebersicht, schnellbuchungen, mahnwesen, profile, kontokorrent, inventurliste, postfach, rechnungen_import
+from database.seed import (
+    run_all_seeds, DURCHLAUFENDE_POSTEN_BESCHREIBUNG, GELDTRANSIT_NAME, GELDTRANSIT_BESCHREIBUNG,
+)
+from api import unternehmen, konten, kategorien, setup, journal, kunden, lieferanten, tagesabschluss, nummernkreise, export, rechnungen, backup, artikel, artikel_gruppen, ust_saetze, pdf_vorlagen, eks, system, ustva, zm, euer, dokumentenpakete, mail, wiederkehrend, buchungsvorlagen, anlageverzeichnis, datev, anlage_s, anlage_g, fristen_api, guv, bank_templates, bank_import, auto_filter, forderungen, cockpit, datenmigration, kontenuebersicht, schnellbuchungen, mahnwesen, profile, kontokorrent, inventurliste, postfach, rechnungen_import, verlauf
 
-SCHEMA_VERSION = 181
+SCHEMA_VERSION = 205
 
-app = FastAPI(title="RechnungsFee API", version="0.1.0")
+# Security-Audit F10: API-Dokumentation (komplette Endpunktliste) nur im Entwicklungsmodus,
+# nicht im ausgelieferten PyInstaller-Sidecar (sys.frozen).
+_IST_RELEASE = getattr(sys, "frozen", False)
+app = FastAPI(
+    title="RechnungsFee API", version="0.1.0",
+    docs_url=None if _IST_RELEASE else "/docs",
+    redoc_url=None if _IST_RELEASE else "/redoc",
+    openapi_url=None if _IST_RELEASE else "/openapi.json",
+)
+
+# Issue #537: vor CORS registriert = innere Schicht → auch Fehlerantworten tragen CORS-Header,
+# Traceback landet in backend.log (statt „Failed to fetch“ ohne jede Spur)
+from utils.fehler_middleware import FehlerMiddleware  # noqa: E402
+app.add_middleware(FehlerMiddleware)
 
 app.add_middleware(
     CORSMiddleware,
@@ -47,6 +65,13 @@ app.add_middleware(
         "Content-Disposition",
         "X-Datev-Eintraege",
         "X-Datev-Uebersprungen",
+        # fehlten bis Issue #502: in der installierten App (anderer Origin als das Backend)
+        # waren sie für das Frontend unlesbar - „ohne Sachkonto“ zeigte immer 0
+        "X-Datev-LeerKonto",
+        "X-Datev-Belege",
+        "X-Datev-Verrechnung",
+        "X-Datev-Verrechnung-Belege",
+        "X-Datev-Geldtransit-Kollision",
         "X-Buchhalter-Eintraege",
         "X-GoBD-Buchungen",
         "X-GoBD-Belege",
@@ -57,6 +82,16 @@ app.add_middleware(
 from utils.pdf_dateiname_pfad import PdfDateinameMiddleware  # noqa: E402
 from utils import backup_metadata, backup_zip  # noqa: E402
 app.add_middleware(PdfDateinameMiddleware)
+
+# Security-Audit F2/F4/F7: Host- und Origin-Prüfung, nosniff + CSP für Datei-Antworten.
+# Zuletzt hinzugefügt = äußerste Schicht → fremde Requests werden vor allem anderen abgewiesen.
+from utils.sicherheit_middleware import SicherheitMiddleware  # noqa: E402
+app.add_middleware(SicherheitMiddleware)
+
+# Security-Audit F4 Teil 2: Sitzungstoken. Dev-Modus (uvicorn main:app) liest es optional aus
+# RECHNUNGSFEE_TOKEN; der Sidecar bekommt es von Tauri über stdin (siehe __main__ unten).
+from utils import sitzungstoken  # noqa: E402
+sitzungstoken.aus_umgebung()
 
 app.include_router(setup.router)
 app.include_router(unternehmen.router)
@@ -103,6 +138,7 @@ app.include_router(cockpit.router)
 app.include_router(datenmigration.router)
 app.include_router(mahnwesen.router)
 app.include_router(rechnungen_import.router)
+app.include_router(verlauf.router)
 
 
 @app.post("/api/shutdown")
@@ -114,6 +150,31 @@ def shutdown():
         os._exit(0)
     threading.Thread(target=_exit, daemon=True).start()
     return {"ok": True}
+
+
+class SignierteUrlRequest(BaseModel):
+    url: str
+
+
+@app.post("/api/signierte-url")
+def signierte_url(data: SignierteUrlRequest):
+    """Security-Audit F4 Teil 2: Kurzzeit-Link für Fenster/iframe/<img>, die keinen
+    Authorization-Header senden können (siehe utils/sitzungstoken.py). Der Aufruf selbst
+    braucht das Sitzungstoken."""
+    from urllib.parse import urlsplit, unquote
+    try:
+        teile = urlsplit(data.url)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Ungültige Adresse.")
+    pfad = unquote(teile.path)
+    if teile.netloc and teile.hostname not in ("127.0.0.1", "localhost"):
+        raise HTTPException(status_code=422, detail="Nur Adressen des lokalen Backends.")
+    if not pfad.startswith("/api/") or ".." in pfad.split("/") or pfad == "/api/signierte-url":
+        raise HTTPException(status_code=422, detail="Nur API-Adressen können signiert werden.")
+    signiert = sitzungstoken.signiere(pfad, teile.query)
+    # Schema/Host/Port und den kodierten Pfad der Eingabe beibehalten, nur die Query ersetzen
+    basis = data.url.split("?", 1)[0].split("#", 1)[0]
+    return {"url": basis + signiert[len(pfad):]}
 
 
 def _decrypt_bytes(data: bytes, passwort: str) -> bytes:
@@ -240,12 +301,27 @@ def backup_erstellen():
     if not row:
         return {"ok": True}
 
-    pfad1, pfad2, passwort, smb_benutzer, smb_passwort, pfad1_lokal_ok, pfad2_lokal_ok, behalten = row
+    pfad1, pfad2, passwort_marker, smb_benutzer, smb_marker, pfad1_lokal_ok, pfad2_lokal_ok, behalten = row
     behalten = int(behalten or 5)
-    extern_konfiguriert = bool(passwort and (pfad1 or pfad2))
+    extern_konfiguriert = bool(passwort_marker and (pfad1 or pfad2))
     if not extern_konfiguriert:
         print("[Backup] Externe Ziele übersprungen: kein Verschlüsselungs-Passwort gesetzt")
         return {"ok": True, "extern_konfiguriert": False}
+
+    # Security-Audit F6: Spalten enthalten nur Marker, Passwörter kommen aus dem Schlüsselbund
+    try:
+        passwort = geheimnisse.lesen("backup_extern_passwort", passwort_marker)
+    except geheimnisse.GeheimnisFehlt:
+        print("[Backup] Verschlüsselungs-Passwort nicht lesbar – externe Ziele übersprungen")
+        return {"ok": True, "extern_konfiguriert": True, "fehler": [
+            "Backup-Passwort nicht gefunden (z. B. nach Wiederherstellung auf einem anderen Rechner). "
+            "Bitte unter Backup neu eingeben."
+        ]}
+    try:
+        smb_passwort = geheimnisse.lesen("backup_smb_passwort", smb_marker)
+        smb_passwort_fehlt = False
+    except geheimnisse.GeheimnisFehlt:
+        smb_passwort, smb_passwort_fehlt = None, True
 
     # Vollbackup (DB + Uploads) als ZIP erstellen und verschlüsseln
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -266,6 +342,9 @@ def backup_erstellen():
         if not lokal_ok and _ist_systemlaufwerk(pfad):
             uebersprungen.append(pfad)
             print(f"[Backup] Systemlaufwerk übersprungen: {pfad}")
+            continue
+        if pfad.startswith("smb://") and smb_passwort_fehlt:
+            fehler.append(f"{pfad}: SMB-Passwort nicht gefunden – bitte unter Backup neu eingeben")
             continue
         try:
             if pfad.startswith("smb://"):
@@ -317,6 +396,13 @@ def _pruefe_backup(content: bytes) -> backup_metadata.Pruefergebnis:
                 neuester_zeitpunkt=neueste["completed_at"] if neueste else None,
             )
             hat_sqlite_db = "rechnungsfee.db" in zf.namelist()
+            # Security-Audit F1: ZIP-Slip/ZIP-Bomben und integrity_check zusätzlich zum Manifest.
+            try:
+                _pruefe_backup_eintraege(zf, APP_DATA_DIR / "uploads")
+                if hat_sqlite_db:
+                    _pruefe_backup_datenbank(zf)
+            except ValueError as e:
+                ergebnis.blockaden.append({"code": "ungueltiges_backup", "meldung": f"Ungültiges Backup: {e}"})
     except zipfile.BadZipFile:
         raise HTTPException(status_code=400, detail="Ungültige ZIP-Datei (oder falsches Passwort)")
     # Portable Backups erkennt das Kernmodul, einspielen lassen sie sich hier noch nicht.
@@ -356,6 +442,59 @@ async def backup_wiederherstellen(
 
     RESTORE_MARKER_ZIP.write_bytes(content)
     return {"ok": True, "neustart_erforderlich": True}
+
+
+# Obergrenzen gegen ZIP-Bomben (Security-Audit F1). Großzügig, da ein Backup alle Belege enthält.
+_BACKUP_MAX_EINTRAEGE = 100_000
+_BACKUP_MAX_GROESSE   = 10 * 1024 ** 3   # 10 GB entpackt
+
+
+def _pruefe_backup_eintraege(zf, uploads_dir: Path) -> list[tuple[str, Path]]:
+    """Prüft alle Einträge eines Backup-ZIPs und liefert (Name, Zielpfad) der Belege.
+
+    Security-Audit F1 (ZIP-Slip): Ein Eintrag wie „uploads/../../.config/autostart/x.desktop“
+    oder „uploads//absoluter/pfad“ würde beim Entpacken außerhalb des Uploads-Ordners
+    schreiben. Jeder Zielpfad muss aufgelöst innerhalb von uploads_dir liegen – sonst wird
+    das ganze Backup abgelehnt (ValueError), nicht nur der Eintrag übersprungen.
+    """
+    infos = zf.infolist()
+    if len(infos) > _BACKUP_MAX_EINTRAEGE:
+        raise ValueError(f"zu viele Einträge ({len(infos)})")
+    if sum(i.file_size for i in infos) > _BACKUP_MAX_GROESSE:
+        raise ValueError("entpackte Größe überschreitet 10 GB")
+
+    basis = uploads_dir.resolve()
+    ziele: list[tuple[str, Path]] = []
+    for info in infos:
+        name = info.filename
+        if not name.startswith("uploads/") or name.endswith("/"):
+            continue
+        # Windows-Backups koennen "\" statt "/" in Unterordnern enthalten
+        # (Path.__str__ von WindowsPath) – hier unabhaengig vom Erstellungs-OS normalisieren.
+        rel = name[len("uploads/"):].replace("\\", "/")
+        ziel = (basis / rel).resolve()
+        if ziel == basis or not ziel.is_relative_to(basis):
+            raise ValueError(f"unzulässiger Pfad {name!r}")
+        ziele.append((name, ziel))
+    return ziele
+
+
+def _pruefe_backup_datenbank(zf) -> None:
+    """Prüft rechnungsfee.db im Backup-ZIP mit PRAGMA integrity_check (Security-Audit F1)."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        pfad = Path(tmp) / "pruefung.db"
+        pfad.write_bytes(zf.read("rechnungsfee.db"))
+        try:
+            con = sqlite3.connect(str(pfad))
+            try:
+                ergebnis = con.execute("PRAGMA integrity_check").fetchone()
+            finally:
+                con.close()
+        except sqlite3.DatabaseError:
+            raise ValueError("rechnungsfee.db ist keine gültige Datenbank")
+        if not ergebnis or ergebnis[0] != "ok":
+            raise ValueError("rechnungsfee.db ist beschädigt")
 
 
 def _ist_systemlaufwerk(pfad: str) -> bool:
@@ -399,6 +538,113 @@ def _backup_datenbank(backup_type: str) -> None:
         print(f"[Migration] Altes Backup gelöscht: {old.name}")
 
 
+def _geheimnis_spalten(con: sqlite3.Connection) -> list[str]:
+    try:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(unternehmen)").fetchall()}
+    except sqlite3.DatabaseError:
+        return []
+    return [f for f in geheimnisse.FELDER if f in cols]
+
+
+def _geheimnis_zeile(con: sqlite3.Connection, felder: list[str]) -> tuple | None:
+    return con.execute(
+        f"SELECT id, {', '.join(felder)} FROM unternehmen ORDER BY id LIMIT 1"
+    ).fetchone()
+
+
+def _geheimnisse_ueberschreiben(con: sqlite3.Connection, zeilen_id: int, werte: dict) -> None:
+    """Setzt die Spalten und sorgt dafür, dass der alte Klartext nicht in freien Seiten oder
+    in der WAL-Datei liegen bleibt (secure_delete + VACUUM + Checkpoint)."""
+    con.execute("PRAGMA secure_delete = ON")
+    con.execute(
+        f"UPDATE unternehmen SET {', '.join(f'{f} = ?' for f in werte)} WHERE id = ?",
+        [*werte.values(), zeilen_id],
+    )
+    con.commit()
+    try:
+        con.execute("VACUUM")
+    except sqlite3.OperationalError as e:
+        print(f"[Geheimnisse] VACUUM nicht möglich: {e}")
+    try:
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.OperationalError:
+        pass
+
+
+def _migrate_geheimnisse() -> None:
+    """Security-Audit F6: Klartext-Passwörter aus der Datenbank in den Schlüsselbund umziehen.
+
+    Läuft bei JEDEM Start (idempotent, wie _migrate_kategorien) statt als versionierte Migration:
+    so werden auch Klartexte aus später wiederhergestellten Alt-Backups sofort umgezogen. Ohne
+    Klartext in der DB kostet der Lauf nur ein SELECT.
+
+    Danach werden die lokalen Snapshots unter backups/ bereinigt: derselbe Klartext wie im
+    Schlüsselbund → derselbe Marker (Wiederherstellen funktioniert auf diesem Rechner weiter),
+    ein abweichender älterer Klartext → NULL (müsste nach dem Wiederherstellen neu eingegeben
+    werden). Bereits heruntergeladene ZIPs und externe .zip.enc lassen sich nicht bereinigen.
+    """
+    try:
+        con = sqlite3.connect(str(DB_PATH))
+    except sqlite3.Error:
+        return
+    try:
+        felder = _geheimnis_spalten(con)
+        if not felder:
+            return
+        zeile = _geheimnis_zeile(con, felder)
+        if zeile:
+            zeilen_id, *werte = zeile
+            neu = {
+                feld: geheimnisse.speichern(feld, wert)
+                for feld, wert in zip(felder, werte)
+                if not geheimnisse.ist_marker(wert)
+            }
+            if neu:
+                _geheimnisse_ueberschreiben(con, zeilen_id, neu)
+                print(f"[Geheimnisse] {len(neu)} Passwort/Passwörter aus der Datenbank umgezogen "
+                      f"(Ablage: {geheimnisse.speicherort()})")
+        zeile = _geheimnis_zeile(con, felder)
+        aktuell = dict(zip(felder, zeile[1:])) if zeile else {}
+    finally:
+        con.close()
+
+    backup_dir = DB_PATH.parent / "backups"
+    if not backup_dir.is_dir():
+        return
+    klartext_cache: dict[str, str | None] = {}
+
+    def _aktueller_klartext(feld: str) -> str | None:
+        if feld not in klartext_cache:
+            try:
+                klartext_cache[feld] = geheimnisse.lesen(feld, aktuell.get(feld))
+            except geheimnisse.GeheimnisFehlt:
+                klartext_cache[feld] = None
+        return klartext_cache[feld]
+
+    for snapshot in sorted(backup_dir.glob("rechnungsfee_*.db")):
+        try:
+            sc = sqlite3.connect(str(snapshot))
+            try:
+                s_felder = _geheimnis_spalten(sc)
+                s_zeile = _geheimnis_zeile(sc, s_felder) if s_felder else None
+                if not s_zeile:
+                    continue
+                s_id, *s_werte = s_zeile
+                ersatz = {}
+                for feld, wert in zip(s_felder, s_werte):
+                    if geheimnisse.ist_marker(wert):
+                        continue
+                    gleich = _aktueller_klartext(feld) == wert
+                    ersatz[feld] = aktuell.get(feld) if gleich else None
+                if ersatz:
+                    _geheimnisse_ueberschreiben(sc, s_id, ersatz)
+                    print(f"[Geheimnisse] Snapshot bereinigt: {snapshot.name}")
+            finally:
+                sc.close()
+        except sqlite3.Error as e:
+            print(f"[Geheimnisse] Snapshot {snapshot.name} nicht bereinigt: {e}")
+
+
 RESTORE_MARKER_ZIP = APP_DATA_DIR / "restore_pending.zip"
 RESTORE_MARKER_DB  = APP_DATA_DIR / "restore_pending.db"
 
@@ -428,19 +674,17 @@ def _prüfe_wiederherstellung() -> None:
                 if pruefung.blockaden:
                     raise ValueError(" ".join(b["meldung"] for b in pruefung.blockaden))
                 names = zf.namelist()
+                uploads_dir = APP_DATA_DIR / "uploads"
+                # Erneut prüfen, BEVOR irgendetwas ersetzt wird: der Marker liegt auf der Platte
+                # und könnte nach dem Upload ausgetauscht worden sein (Security-Audit F1).
+                upload_entries = _pruefe_backup_eintraege(zf, uploads_dir)
                 if "rechnungsfee.db" in names:
                     zf.extract("rechnungsfee.db", APP_DATA_DIR)
                     print("[Wiederherstellung] Datenbank (ZIP) wiederhergestellt")
-                upload_entries = [n for n in names if n.startswith("uploads/") and not n.endswith("/")]
                 if upload_entries:
-                    uploads_dir = APP_DATA_DIR / "uploads"
                     if uploads_dir.exists():
                         shutil.rmtree(uploads_dir)
-                    for name in upload_entries:
-                        # Windows-Backups koennen "\" statt "/" in Unterordnern enthalten
-                        # (Path.__str__ von WindowsPath) – hier unabhaengig vom Erstellungs-OS normalisieren.
-                        rel = name[len("uploads/"):].replace("\\", "/")
-                        ziel = uploads_dir / rel
+                    for name, ziel in upload_entries:
                         ziel.parent.mkdir(parents=True, exist_ok=True)
                         ziel.write_bytes(zf.read(name))
                     print(f"[Wiederherstellung] {len(upload_entries)} Belege wiederhergestellt")
@@ -488,6 +732,7 @@ def _run_migrations() -> None:
             # (identisches Muster wie beim journal-Trigger oben, Issue #268-Folgefehler).
             "protect_vorsteuer_ansprueche_update",
             "protect_vorsteuer_ansprueche_delete",
+            "protect_journal_anhaenge_delete",  # Issue #568
         ]:
             conn.execute(text(f"DROP TRIGGER IF EXISTS {trigger}"))
         conn.commit()
@@ -4113,6 +4358,445 @@ def _run_migrations() -> None:
             conn.commit()
             print("[Migration] Schema auf Version 181 (Issue #480: EÜR-Zeile 16 für sonstige Einnahmen)")
 
+    if version < 182:
+        with engine.connect() as conn:
+            # Issue #491: Kleinunternehmergrenze - Beginn der Tätigkeit (Gründungsjahr 25.000 €)
+            # und Umsatz vor RechnungsFee (Vorjahr + Startjahr, nur für die Warnung).
+            # Issue #492: Befreiungsgrund für steuerfreie Umsätze nach § 4 UStG am Unternehmen,
+            # Kennzeichen „steuerfrei nach § 4“ an der Rechnung.
+            _u182 = {r[1] for r in conn.execute(text("PRAGMA table_info(unternehmen)")).fetchall()}
+            for _spalte, _typ in [
+                ("taetigkeit_beginn", "DATE"),
+                ("umsatz_extern_jahr", "INTEGER"),
+                ("umsatz_extern_vorjahr", "NUMERIC(12,2)"),
+                ("umsatz_extern_startjahr", "NUMERIC(12,2)"),
+                ("steuerbefreiung_4", "VARCHAR(20)"),
+            ]:
+                if _u182 and _spalte not in _u182:
+                    conn.execute(text(f"ALTER TABLE unternehmen ADD COLUMN {_spalte} {_typ}"))
+            _r182 = {r[1] for r in conn.execute(text("PRAGMA table_info(rechnungen)")).fetchall()}
+            if _r182 and "steuerfrei_4" not in _r182:
+                conn.execute(text("ALTER TABLE rechnungen ADD COLUMN steuerfrei_4 BOOLEAN NOT NULL DEFAULT 0"))
+            # Beginn der Tätigkeit aus den EKS-Einstellungen übernehmen (Format YYYY-MM), falls
+            # dort schon eingetragen - nur wenn am Unternehmen noch leer
+            _e182 = {r[1] for r in conn.execute(text("PRAGMA table_info(eks_einstellungen)")).fetchall()}
+            if _u182 and "taetigkeitsbeginn" in _e182:
+                _tb = conn.execute(text("SELECT taetigkeitsbeginn FROM eks_einstellungen WHERE id = 1")).scalar()
+                if _tb and len(_tb) == 7 and _tb[4] == "-":
+                    conn.execute(text(
+                        "UPDATE unternehmen SET taetigkeit_beginn = :d WHERE taetigkeit_beginn IS NULL"
+                    ), {"d": f"{_tb}-01"})
+            conn.execute(text("PRAGMA user_version = 182"))
+            conn.commit()
+            print("[Migration] Schema auf Version 182 (Issue #491/#492: Kleinunternehmergrenze, steuerfreie Umsätze § 4)")
+
+    if version < 183:
+        # Issue #495: Empfänger im Adressfeld von Angebot/Auftrag/Proforma/Lieferschein – eine
+        # Lieferadresse (Standort) des Kunden statt seiner Rechnungsanschrift. Getrennt von
+        # lieferadresse_id (Lieferort-Zeile), die Rechnung geht weiter an den Kunden selbst.
+        with engine.connect() as conn:
+            re183 = {r[1] for r in conn.execute(text("PRAGMA table_info(rechnungen)")).fetchall()}
+            if "empfaenger_adresse_id" not in re183:
+                conn.execute(text(
+                    "ALTER TABLE rechnungen ADD COLUMN empfaenger_adresse_id INTEGER REFERENCES kunden_lieferadressen(id)"
+                ))
+            conn.execute(text("PRAGMA user_version = 183"))
+            conn.commit()
+            print("[Migration] Schema auf Version 183 (Issue #495: rechnungen.empfaenger_adresse_id)")
+
+    if version < 184:
+        # Issue #495: eigene Mailadresse je Adresse (Filiale/Standort) – wird beim Versand
+        # vorgeschlagen, wenn die Adresse im Adressfeld des Dokuments steht.
+        with engine.connect() as conn:
+            la184 = {r[1] for r in conn.execute(text("PRAGMA table_info(kunden_lieferadressen)")).fetchall()}
+            if la184 and "email" not in la184:
+                conn.execute(text("ALTER TABLE kunden_lieferadressen ADD COLUMN email VARCHAR(200)"))
+            conn.execute(text("PRAGMA user_version = 184"))
+            conn.commit()
+            print("[Migration] Schema auf Version 184 (Issue #495: kunden_lieferadressen.email)")
+
+    if version < 185:
+        # Issue #495: optionaler eigener Name/Firma je Adresse (leer = aus den Kundenstammdaten)
+        with engine.connect() as conn:
+            la185 = {r[1] for r in conn.execute(text("PRAGMA table_info(kunden_lieferadressen)")).fetchall()}
+            if la185 and "name" not in la185:
+                conn.execute(text("ALTER TABLE kunden_lieferadressen ADD COLUMN name VARCHAR(200)"))
+            conn.execute(text("PRAGMA user_version = 185"))
+            conn.commit()
+            print("[Migration] Schema auf Version 185 (Issue #495: kunden_lieferadressen.name)")
+
+    if version < 186:
+        # Issue #534-Folgefund: ZUGFeRD-Automatik (Firmenname + USt-IdNr./Steuernummer) lief nur
+        # im Kundenformular - per CSV-Datenübernahme angelegte Kunden hatten zugferd_aktiv=0,
+        # obwohl das Formular den Schalter bei denselben Daten fest einschaltet.
+        with engine.connect() as conn:
+            k186 = {r[1] for r in conn.execute(text("PRAGMA table_info(kunden)")).fetchall()}
+            n = 0
+            if {"zugferd_aktiv", "firmenname", "ust_idnr"} <= k186:
+                n = conn.execute(text(
+                    "UPDATE kunden SET zugferd_aktiv = 1 "
+                    "WHERE COALESCE(zugferd_aktiv, 0) = 0 "
+                    "AND TRIM(COALESCE(firmenname, '')) <> '' AND TRIM(COALESCE(ust_idnr, '')) <> ''"
+                )).rowcount
+            conn.execute(text("PRAGMA user_version = 186"))
+            conn.commit()
+            print(f"[Migration] Schema auf Version 186 (Issue #534: ZUGFeRD-Automatik für {n} Kunden nachgezogen)")
+
+    if version < 187:
+        # Issue #530: öffentliche Auftraggeber (XRechnung mit Leitweg-ID) – Opt-in-Funktion,
+        # Kunden-Schalter + Leitweg-ID, archivierte XRechnung-XML als Original (GoBD)
+        with engine.connect() as conn:
+            for tabelle, spalten in (
+                ("unternehmen", [("oeffentliche_auftraggeber_aktiv", "BOOLEAN NOT NULL DEFAULT 0")]),
+                ("kunden", [("oeffentlicher_auftraggeber", "BOOLEAN NOT NULL DEFAULT 0"),
+                            ("leitweg_id", "VARCHAR(50)")]),
+                ("rechnungen", [("original_xml_pfad", "VARCHAR(500)")]),
+            ):
+                cols = {r[1] for r in conn.execute(text(f"PRAGMA table_info({tabelle})")).fetchall()}
+                if not cols:
+                    continue
+                for name, typ in spalten:
+                    if name not in cols:
+                        conn.execute(text(f"ALTER TABLE {tabelle} ADD COLUMN {name} {typ}"))
+            conn.execute(text("PRAGMA user_version = 187"))
+            conn.commit()
+            print("[Migration] Schema auf Version 187 (Issue #530: öffentliche Auftraggeber, Leitweg-ID, original_xml_pfad)")
+
+    if version < 188:
+        # Issue #505: Lagerbewegungen je Dokument (Tabelle per create_all) + Kennzeichen, ob ein
+        # Dokument nach der neuen Regel gebucht wurde. Kein Backfill: Altdokumente lassen sich nicht
+        # exakt rekonstruieren (Stichtag), bestehende Fehlbestände korrigiert die Inventur.
+        with engine.connect() as conn:
+            cols = {r[1] for r in conn.execute(text("PRAGMA table_info(rechnungen)")).fetchall()}
+            if cols and "lager_erfasst" not in cols:
+                conn.execute(text("ALTER TABLE rechnungen ADD COLUMN lager_erfasst BOOLEAN NOT NULL DEFAULT 0"))
+            conn.execute(text("PRAGMA user_version = 188"))
+            conn.commit()
+            print("[Migration] Schema auf Version 188 (Issue #505: lagerbewegungen, rechnungen.lager_erfasst)")
+
+    if version < 189:
+        with engine.connect() as conn:
+            # Issue #497: Datum des Forderungsausfalls - Korrektur nach §17 Abs. 2 Nr. 1 UStG in
+            # ZM und UStVA KZ 41/21. Bereits ausgebuchte Rechnungen bleiben ohne Datum (NULL).
+            # (Im PR #521 als 183 nummeriert, beim Merge auf 189 verschoben)
+            _r189 = {r[1] for r in conn.execute(text("PRAGMA table_info(rechnungen)")).fetchall()}
+            if _r189 and "ausfall_datum" not in _r189:
+                conn.execute(text("ALTER TABLE rechnungen ADD COLUMN ausfall_datum DATE"))
+            conn.execute(text("PRAGMA user_version = 189"))
+            conn.commit()
+            print("[Migration] Schema auf Version 189 (Issue #497: rechnungen.ausfall_datum)")
+
+    if version < 190:
+        with engine.connect() as conn:
+            # Issue #567: steuerfreie Einnahmen nach § 3 Nr. 26/26a EStG je Erlös-Kategorie
+            # (Übungsleiter-/Ehrenamtspauschale) - EÜR Zeile 78 und Anlage S Zeile 57.
+            _k190 = {r[1] for r in conn.execute(text("PRAGMA table_info(kategorien)")).fetchall()}
+            if _k190 and "steuerfrei_paragraf" not in _k190:
+                conn.execute(text("ALTER TABLE kategorien ADD COLUMN steuerfrei_paragraf VARCHAR(10)"))
+            conn.execute(text("PRAGMA user_version = 190"))
+            conn.commit()
+            print("[Migration] Schema auf Version 190 (Issue #567: kategorien.steuerfrei_paragraf)")
+
+    if version < 191:
+        with engine.connect() as conn:
+            # Issue #566: Buchungsvorlagen mit Zahlungsart (bisher fest „Bank“ beim Buchen) und
+            # Kunde bei Einnahme-Vorlagen. Bestehende Vorlagen behalten „Bank“.
+            _b191 = {r[1] for r in conn.execute(text("PRAGMA table_info(buchungsvorlagen)")).fetchall()}
+            for name, typ in [
+                ("zahlungsart", "VARCHAR(20) NOT NULL DEFAULT 'Bank'"),
+                ("kunde_id", "INTEGER REFERENCES kunden(id) ON DELETE SET NULL"),
+            ]:
+                if _b191 and name not in _b191:
+                    conn.execute(text(f"ALTER TABLE buchungsvorlagen ADD COLUMN {name} {typ}"))
+            conn.execute(text("PRAGMA user_version = 191"))
+            conn.commit()
+            print("[Migration] Schema auf Version 191 (Issue #566: buchungsvorlagen.zahlungsart, kunde_id)")
+
+    if version < 192:
+        with engine.connect() as conn:
+            # Issue #566: Lieferant bei direkt gebuchten Ausgaben - bewusst ohne REFERENCES
+            # (versiegelte Zeilen, Anonymisieren des Lieferanten muss möglich bleiben).
+            # Kein Backfill: bestehende Buchungen sind GoBD-versiegelt.
+            _j192 = {r[1] for r in conn.execute(text("PRAGMA table_info(journal)")).fetchall()}
+            if _j192 and "lieferant_id" not in _j192:
+                conn.execute(text("ALTER TABLE journal ADD COLUMN lieferant_id INTEGER"))
+            conn.execute(text("PRAGMA user_version = 192"))
+            conn.commit()
+            print("[Migration] Schema auf Version 192 (Issue #566: journal.lieferant_id)")
+
+    if version < 193:
+        with engine.connect() as conn:
+            # Issue #578: voller Abzug im Anschaffungsjahr für EDV mit Nutzungsdauer 1 Jahr
+            # (BMF-Schreiben Computerhardware/Software). Opt-in - bestehende Anlagegüter behalten
+            # die monatsgenaue Verteilung, damit bereits abgegebene EÜR-Jahre unverändert bleiben.
+            _a193 = {r[1] for r in conn.execute(text("PRAGMA table_info(anlageverzeichnis)")).fetchall()}
+            if _a193 and "afa_sofort" not in _a193:
+                conn.execute(text("ALTER TABLE anlageverzeichnis ADD COLUMN afa_sofort BOOLEAN NOT NULL DEFAULT 0"))
+            conn.execute(text("PRAGMA user_version = 193"))
+            conn.commit()
+            print("[Migration] Schema auf Version 193 (Issue #578: anlageverzeichnis.afa_sofort)")
+
+    if version < 194:
+        with engine.connect() as conn:
+            # Issue #561: eigene Mailvorlage (Betreff + Text) für Mahnungen
+            _u194 = {r[1] for r in conn.execute(text("PRAGMA table_info(unternehmen)")).fetchall()}
+            for name, typ in [("mail_betreff_mahnung", "VARCHAR(500)"), ("mail_text_mahnung", "TEXT")]:
+                if _u194 and name not in _u194:
+                    conn.execute(text(f"ALTER TABLE unternehmen ADD COLUMN {name} {typ}"))
+            conn.execute(text("PRAGMA user_version = 194"))
+            conn.commit()
+            print("[Migration] Schema auf Version 194 (Issue #561: unternehmen.mail_betreff_mahnung, mail_text_mahnung)")
+
+    if version < 195:
+        with engine.connect() as conn:
+            # Issue #562: Schalter für die Spalte „Art.-Nr.“ auf Dokumenten. Bisher erschien sie
+            # automatisch, sobald ein Artikel einen Artikelcode hatte - wer solche Einträge hat,
+            # bekommt den Schalter eingeschaltet, damit sich bei niemandem ungefragt etwas ändert.
+            _u195 = {r[1] for r in conn.execute(text("PRAGMA table_info(unternehmen)")).fetchall()}
+            if _u195 and "pdf_artikelnummer" not in _u195:
+                conn.execute(text("ALTER TABLE unternehmen ADD COLUMN pdf_artikelnummer BOOLEAN NOT NULL DEFAULT 0"))
+                hat_codes = conn.execute(text(
+                    "SELECT 1 FROM artikel WHERE artikelcode IS NOT NULL AND TRIM(artikelcode) <> '' LIMIT 1"
+                )).first()
+                if hat_codes:
+                    conn.execute(text("UPDATE unternehmen SET pdf_artikelnummer = 1"))
+            conn.execute(text("PRAGMA user_version = 195"))
+            conn.commit()
+            print("[Migration] Schema auf Version 195 (Issue #562: unternehmen.pdf_artikelnummer)")
+
+    if version < 196:
+        with engine.connect() as conn:
+            # Community-Frage: importierte/extern erstellte Rechnungen dürfen gemahnt werden. Eine
+            # im Altsystem bereits verschickte Mahnstufe samt Datum wird festgehalten, damit die
+            # Zählung nicht wieder bei der Zahlungserinnerung anfängt.
+            _r196 = {r[1] for r in conn.execute(text("PRAGMA table_info(rechnungen)")).fetchall()}
+            for name, typ in [("altsystem_mahnstufe", "INTEGER NOT NULL DEFAULT 0"),
+                              ("altsystem_gemahnt_am", "DATE")]:
+                if _r196 and name not in _r196:
+                    conn.execute(text(f"ALTER TABLE rechnungen ADD COLUMN {name} {typ}"))
+            conn.execute(text("PRAGMA user_version = 196"))
+            conn.commit()
+            print("[Migration] Schema auf Version 196 (rechnungen.altsystem_mahnstufe, altsystem_gemahnt_am)")
+
+    if version < 197:
+        with engine.connect() as conn:
+            # Issue #568 Stufe 2: mehrere Belege je Journalbuchung. Bestehende Belege werden als
+            # erster Anhang übernommen - nur INSERT in die neue Tabelle, die (ggf. versiegelte)
+            # journal-Zeile selbst bleibt unverändert.
+            conn.execute(text(
+                "CREATE TABLE IF NOT EXISTS journal_anhaenge ("
+                " id INTEGER PRIMARY KEY,"
+                " journal_id INTEGER NOT NULL REFERENCES journal(id),"
+                " beleg_id INTEGER NOT NULL REFERENCES belege(id),"
+                " erstellt_am DATETIME DEFAULT CURRENT_TIMESTAMP)"
+            ))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_journal_anhaenge_journal_id ON journal_anhaenge (journal_id)"))
+            _j197 = {r[1] for r in conn.execute(text("PRAGMA table_info(journal)")).fetchall()}
+            if "beleg_id" in _j197:
+                conn.execute(text(
+                    "INSERT INTO journal_anhaenge (journal_id, beleg_id) "
+                    "SELECT j.id, j.beleg_id FROM journal j "
+                    "WHERE j.beleg_id IS NOT NULL "
+                    "AND NOT EXISTS (SELECT 1 FROM journal_anhaenge a WHERE a.journal_id = j.id AND a.beleg_id = j.beleg_id) "
+                    "ORDER BY j.id"
+                ))
+            conn.execute(text("PRAGMA user_version = 197"))
+            conn.commit()
+            print("[Migration] Schema auf Version 197 (Issue #568: journal_anhaenge)")
+
+    if version < 198:
+        with engine.connect() as conn:
+            # Issue #592: Rechnungspostfach regelmäßig im Hintergrund abrufen, solange die App läuft
+            # (0 = aus, sonst 15/30/60 Minuten) - neue Rechnungen zeigt das Dashboard an
+            _u198 = {r[1] for r in conn.execute(text("PRAGMA table_info(unternehmen)")).fetchall()}
+            if _u198 and "imap_intervall_minuten" not in _u198:
+                conn.execute(text("ALTER TABLE unternehmen ADD COLUMN imap_intervall_minuten INTEGER NOT NULL DEFAULT 0"))
+            conn.execute(text("PRAGMA user_version = 198"))
+            conn.commit()
+            print("[Migration] Schema auf Version 198 (Issue #592: imap_intervall_minuten)")
+
+    if version < 199:
+        with engine.connect() as conn:
+            # Issue #594: Leistungsdatum je Position (Sammelrechnung) und Schalter für die Spalte
+            # „Datum“. Die Spalten „Pos.“ und „Datum“ hängen jetzt in beiden Vorlagen an den
+            # Schaltern - „Sandra grün“ (Vorlage 1) hatte beide bisher immer. Wer sie nutzt,
+            # bekommt beide Schalter eingeschaltet, damit sich das Bild nicht ungefragt ändert.
+            _p199 = {r[1] for r in conn.execute(text("PRAGMA table_info(rechnungspositionen)")).fetchall()}
+            if _p199 and "leistungsdatum" not in _p199:
+                conn.execute(text("ALTER TABLE rechnungspositionen ADD COLUMN leistungsdatum DATE"))
+            _u199 = {r[1] for r in conn.execute(text("PRAGMA table_info(unternehmen)")).fetchall()}
+            if _u199 and "pdf_positionsdatum" not in _u199:
+                conn.execute(text("ALTER TABLE unternehmen ADD COLUMN pdf_positionsdatum BOOLEAN NOT NULL DEFAULT 0"))
+                conn.execute(text(
+                    "UPDATE unternehmen SET pdf_positionsnummern = 1, pdf_positionsdatum = 1 WHERE pdf_vorlage = 1"
+                ))
+            conn.execute(text("PRAGMA user_version = 199"))
+            conn.commit()
+            print("[Migration] Schema auf Version 199 (Issue #594: Leistungsdatum je Position)")
+
+    if version < 200:
+        with engine.connect() as conn:
+            # Issue #596: Tabelle dokument_verlauf legt normalerweise create_all() an – hier zusätzlich
+            # (checkfirst), damit der Block auch auf Teil-Schemata läuft. Für den Altbestand wird kein
+            # Verlauf erfunden – nur je ausgegebenem Dokument ein Eintrag „ausgegeben“ zum bekannten
+            # Zeitpunkt der ersten Ausgabe (Weg unbekannt) und je versendeter Mahnung einer je
+            # gemahnter Rechnung.
+            from database.models import DokumentVerlauf
+            DokumentVerlauf.__table__.create(conn, checkfirst=True)
+            _tab200 = {r[0] for r in conn.execute(text("SELECT name FROM sqlite_master WHERE type='table'"))}
+            _r200 = {r[1] for r in conn.execute(text("PRAGMA table_info(rechnungen)")).fetchall()}
+            if {"ausgegeben_am", "ist_entwurf", "kunde_id", "lieferant_id"} <= _r200:
+                conn.execute(text("""
+                    INSERT INTO dokument_verlauf (zeitpunkt, rechnung_id, kunde_id, lieferant_id, art, kanal, kopie)
+                    SELECT r.ausgegeben_am, r.id, r.kunde_id, r.lieferant_id, 'ausgegeben', 'unbekannt', 0
+                    FROM rechnungen r
+                    WHERE r.ausgegeben_am IS NOT NULL AND r.ist_entwurf = 0
+                      AND NOT EXISTS (SELECT 1 FROM dokument_verlauf v WHERE v.rechnung_id = r.id)
+                """))
+            if {"mahnungen", "mahnungen_rechnungen"} <= _tab200:
+                conn.execute(text("""
+                    INSERT INTO dokument_verlauf (zeitpunkt, rechnung_id, mahnung_id, kunde_id, art, kanal, kopie)
+                    SELECT m.versendet_am, mr.rechnung_id, m.id, m.kunde_id, 'mahnung_gesendet', 'unbekannt', 0
+                    FROM mahnungen m JOIN mahnungen_rechnungen mr ON mr.mahnung_id = m.id
+                    WHERE m.status IN ('versendet', 'storniert') AND m.versendet_am IS NOT NULL
+                      AND NOT EXISTS (SELECT 1 FROM dokument_verlauf v WHERE v.mahnung_id = m.id)
+                """))
+            conn.execute(text("PRAGMA user_version = 200"))
+            conn.commit()
+            print("[Migration] Schema auf Version 200 (Issue #596: Dokumentverlauf)")
+
+    if version < 201:
+        with engine.connect() as conn:
+            # Issue #596: Kopie gesendeter Mails per IMAP im Ordner „Gesendet“ (Opt-in)
+            _u201 = {r[1] for r in conn.execute(text("PRAGMA table_info(unternehmen)")).fetchall()}
+            for name, typ in [
+                ("gesendet_imap_aktiv", "BOOLEAN NOT NULL DEFAULT 0"),
+                ("gesendet_imap_host", "VARCHAR(200)"),
+                ("gesendet_imap_port", "INTEGER NOT NULL DEFAULT 993"),
+            ]:
+                if _u201 and name not in _u201:
+                    conn.execute(text(f"ALTER TABLE unternehmen ADD COLUMN {name} {typ}"))
+            conn.execute(text("PRAGMA user_version = 201"))
+            conn.commit()
+            print("[Migration] Schema auf Version 201 (Issue #596: Ablage im Ordner Gesendet)")
+
+    if version < 202:
+        with engine.connect() as conn:
+            # Issue #597: Abschlagsrechnung aus Angebot/Auftrag – Verknüpfung auf der Abschlagsrechnung
+            _r202 = {r[1] for r in conn.execute(text("PRAGMA table_info(rechnungen)")).fetchall()}
+            if _r202 and "abschlag_zu_dokument_id" not in _r202:
+                conn.execute(text(
+                    "ALTER TABLE rechnungen ADD COLUMN abschlag_zu_dokument_id INTEGER REFERENCES rechnungen(id)"
+                ))
+            conn.execute(text("PRAGMA user_version = 202"))
+            conn.commit()
+            print("[Migration] Schema auf Version 202 (Issue #597: Abschlag aus Angebot/Auftrag)")
+
+    if version < 203:
+        with engine.connect() as conn:
+            # Issue #604: Kontoinhaber je Konto (Empfänger im QR-Code/E-Rechnung), leer = wie bisher
+            _k203 = {r[1] for r in conn.execute(text("PRAGMA table_info(konten)")).fetchall()}
+            if _k203 and "kontoinhaber" not in _k203:
+                conn.execute(text("ALTER TABLE konten ADD COLUMN kontoinhaber VARCHAR(70)"))
+            conn.execute(text("PRAGMA user_version = 203"))
+            conn.commit()
+            print("[Migration] Schema auf Version 203 (Issue #604: Kontoinhaber je Konto)")
+
+    if version < 204:
+        with engine.connect() as conn:
+            # Issue #606: Formular verlor beim Bearbeiten die Abschlags-Verknüpfung der Abzugszeilen
+            anzahl = _repariere_abschlag_verknuepfung_606(conn)
+            conn.execute(text("PRAGMA user_version = 204"))
+            conn.commit()
+            print(f"[Migration] Schema auf Version 204 (Issue #606: {anzahl} Abschlagsverrechnung(en) wiederhergestellt)")
+
+    if version < 205:
+        with engine.connect() as conn:
+            # Issue #607: Anlagegut merkt sich die Buchung, aus der es eingetragen wurde
+            _a205 = {r[1] for r in conn.execute(text("PRAGMA table_info(anlageverzeichnis)")).fetchall()}
+            if _a205 and "journal_id" not in _a205:
+                conn.execute(text("ALTER TABLE anlageverzeichnis ADD COLUMN journal_id INTEGER REFERENCES journal(id) ON DELETE SET NULL"))
+            conn.execute(text("PRAGMA user_version = 205"))
+            conn.commit()
+            print("[Migration] Schema auf Version 205 (Issue #607: Anlagegut ↔ Buchung)")
+
+
+_ABSCHLAG_ZEILE_606 = "Abzgl. Abschlagsrechnung "
+
+
+def _repariere_abschlag_verknuepfung_606(conn) -> int:
+    """Issue #606: Das Rechnungsformular übernahm beim Laden eines Entwurfs die Markierung
+    abschlag_rechnung_id nicht. Beim Speichern wurden die Abzugszeilen einer Schlussrechnung zu
+    normalen Minus-Positionen und _synchronisiere_abschlagsverrechnung() gab die Abschläge wieder
+    frei (verrechnet_in_rechnung_id = NULL, Kundenguthaben aus Überzahlung wieder offen).
+
+    Stellt beides wieder her, erkannt am automatisch erzeugten Zeilentext
+    „Abzgl. Abschlagsrechnung <Nr> vom …“. Nur wenn eindeutig: Abschlag desselben Kunden,
+    finalisiert, nicht storniert, gerade frei und nur von einer Schlussrechnung referenziert.
+    Beträge bleiben unverändert. Gibt die Zahl der wiederhergestellten Abschläge zurück."""
+    from utils.aenderungsprotokoll import protokolliere_aenderung
+
+    def _spalten(tabelle: str) -> set[str]:
+        return {r[1] for r in conn.execute(text(f"PRAGMA table_info({tabelle})")).fetchall()}
+
+    if not ({"abschlag_rechnung_id", "beschreibung", "brutto"} <= _spalten("rechnungspositionen")
+            and {"kunde_id", "dokument_typ", "verrechnet_in_rechnung_id", "storniert", "ist_entwurf"}
+            <= _spalten("rechnungen")):
+        return 0  # Schema ohne Abschlagsrechnungen - nichts zu reparieren
+    hat_forderungen = bool(_spalten("forderungen"))
+
+    zeilen = conn.execute(text("""
+        SELECT p.id, p.rechnung_id, p.beschreibung, r.kunde_id
+        FROM rechnungspositionen p JOIN rechnungen r ON r.id = p.rechnung_id
+        WHERE p.abschlag_rechnung_id IS NULL AND p.beschreibung LIKE :praefix
+          AND p.brutto < 0 AND r.typ = 'ausgang' AND COALESCE(r.storniert, 0) = 0
+          AND COALESCE(r.dokument_typ, 'Rechnung') = 'Rechnung'
+    """), {"praefix": _ABSCHLAG_ZEILE_606 + "%"}).fetchall()
+
+    # Abschlagsnummer → {schlussrechnung_id: [positions_ids]}
+    kandidaten: dict[tuple, dict[int, list[int]]] = {}
+    for pos_id, rechnung_id, beschreibung, kunde_id in zeilen:
+        nr = beschreibung[len(_ABSCHLAG_ZEILE_606):].split(" vom ")[0].strip()
+        if nr:
+            kandidaten.setdefault((nr, kunde_id), {}).setdefault(rechnung_id, []).append(pos_id)
+
+    grund = "Issue #606: Abschlags-Verknüpfung der Abzugszeile nach Bearbeiten im Formular verloren"
+    anzahl = 0
+    for (nr, kunde_id), je_rechnung in kandidaten.items():
+        if len(je_rechnung) != 1 or kunde_id is None:
+            continue  # mehrdeutig - von Hand prüfen
+        schluss_id, pos_ids = next(iter(je_rechnung.items()))
+        abschlag = conn.execute(text("""
+            SELECT id FROM rechnungen
+            WHERE dokument_typ = 'Abschlagsrechnung' AND rechnungsnummer = :nr AND kunde_id = :k
+              AND verrechnet_in_rechnung_id IS NULL AND COALESCE(storniert, 0) = 0
+              AND COALESCE(ist_entwurf, 0) = 0
+        """), {"nr": nr, "k": kunde_id}).fetchall()
+        if len(abschlag) != 1:
+            continue
+        abschlag_id = abschlag[0][0]
+        for pos_id in pos_ids:
+            conn.execute(text("UPDATE rechnungspositionen SET abschlag_rechnung_id = :a WHERE id = :p"),
+                         {"a": abschlag_id, "p": pos_id})
+            protokolliere_aenderung(conn, tabelle="rechnungspositionen", datensatz_id=pos_id,
+                                    feld="abschlag_rechnung_id", alter_wert=None, neuer_wert=abschlag_id,
+                                    migration_version=204, grund=grund)
+        conn.execute(text("UPDATE rechnungen SET verrechnet_in_rechnung_id = :s WHERE id = :a"),
+                     {"s": schluss_id, "a": abschlag_id})
+        protokolliere_aenderung(conn, tabelle="rechnungen", datensatz_id=abschlag_id,
+                                feld="verrechnet_in_rechnung_id", alter_wert=None, neuer_wert=schluss_id,
+                                migration_version=204, grund=grund)
+        # wie _synchronisiere_abschlagsverrechnung(): Überzahlung steckt im Abzug, Guthaben schließen
+        for (f_id,) in ([] if not hat_forderungen else conn.execute(text("""
+            SELECT id FROM forderungen WHERE typ = 'kundenguthaben' AND rechnung_id = :a AND status = 'offen'
+        """), {"a": abschlag_id}).fetchall()):
+            conn.execute(text("UPDATE forderungen SET status = 'ausgeglichen' WHERE id = :f"), {"f": f_id})
+            protokolliere_aenderung(conn, tabelle="forderungen", datensatz_id=f_id, feld="status",
+                                    alter_wert="offen", neuer_wert="ausgeglichen",
+                                    migration_version=204, grund=grund)
+        anzahl += 1
+    return anzahl
+
 
 def _migrate_kategorien() -> None:
     """EKS-Zuordnungen auf offizielles Formular (04/2025) bringen und fehlende Kategorien eintragen."""
@@ -4276,6 +4960,7 @@ def _migrate_kategorien() -> None:
             {"name": "Reisekosten – ÖPNV",                  "kontenart": "Aufwand", "konto_skr03": "4673", "konto_skr04": "6673", "eks_kategorie": "B7_3",  "euer_zeile": 70,   "vorsteuer_prozent": 100, "ust_satz_standard": 7},
             {"name": "Zinsen & Darlehenskosten",             "kontenart": "Aufwand", "konto_skr03": "2120", "konto_skr04": "7320", "eks_kategorie": "B15",   "euer_zeile": 56,   "vorsteuer_prozent": 0,   "ust_satz_standard": 0},
             {"name": "Kredittilgung",                        "kontenart": "Aufwand", "konto_skr03": "0630", "konto_skr04": "3150", "eks_kategorie": "B16",   "euer_zeile": None, "vorsteuer_prozent": 0,   "ust_satz_standard": 0},
+            {"name": "Instandhaltungsrücklage (WEG)",          "kontenart": "Aufwand", "konto_skr03": "1500", "konto_skr04": "1300", "eks_kategorie": None,    "euer_zeile": None, "vorsteuer_prozent": 0,   "ust_satz_standard": 0, "beschreibung": "Rücklagen-Anteil des Hausgelds einer Wohnungseigentümergemeinschaft – Vermögen bei der WEG, beim Bezahlen keine Betriebsausgabe. Den laut Jahresabrechnung verwendeten Betrag als Ausgabe ohne Geldbewegung buchen (Issue #507)."},
             {"name": "Umsatzsteuer-Zahlung FA",              "kontenart": "Aufwand", "konto_skr03": "1780", "konto_skr04": "3820", "eks_kategorie": "B18",   "euer_zeile": 58,   "vorsteuer_prozent": 0,   "ust_satz_standard": 0},
             {"name": "Anlagevermögen (Kauf)",                "kontenart": "Anlage",  "konto_skr03": "0400", "konto_skr04": "0630", "eks_kategorie": "B8",    "euer_zeile": None, "vorsteuer_prozent": 100, "ust_satz_standard": 19},
             {"name": "Investition aus Zuwendung Dritter",   "kontenart": "Anlage",  "konto_skr03": "0400", "konto_skr04": "0630", "eks_kategorie": "B9",    "euer_zeile": None, "vorsteuer_prozent": 100, "ust_satz_standard": 19},
@@ -4286,6 +4971,10 @@ def _migrate_kategorien() -> None:
             {"name": "Rentenversicherung (freiwillig)",      "kontenart": "Privat",  "konto_skr03": "1820", "konto_skr04": "2200", "eks_kategorie": "C4",    "euer_zeile": None, "vorsteuer_prozent": 0,   "ust_satz_standard": 0},
             {"name": "Riester-Beiträge",                     "kontenart": "Privat",  "konto_skr03": "1820", "konto_skr04": "2200", "eks_kategorie": "C9",    "euer_zeile": None, "vorsteuer_prozent": 0,   "ust_satz_standard": 0},
             {"name": "Sonstige Absetzungen",                 "kontenart": "Privat",  "konto_skr03": "1800", "konto_skr04": "2100", "eks_kategorie": "C10",   "euer_zeile": None, "vorsteuer_prozent": 0,   "ust_satz_standard": 0},
+            # Issue #564: erfolgsneutral, bei Einnahme und Ausgabe wählbar (Kontenart Neutral)
+            {"name": "Durchlaufende Posten",             "kontenart": "Neutral", "konto_skr03": "1590", "konto_skr04": "1370", "eks_kategorie": None,    "euer_zeile": None, "vorsteuer_prozent": 0,   "ust_satz_standard": 0, "beschreibung": DURCHLAUFENDE_POSTEN_BESCHREIBUNG},
+            # Umbuchung zwischen eigenen Konten, SKR03 1360 / SKR04 1460 (DATEV-Kontenrahmen 2026)
+            {"name": GELDTRANSIT_NAME,                    "kontenart": "Neutral", "konto_skr03": "1360", "konto_skr04": "1460", "eks_kategorie": None,    "euer_zeile": None, "vorsteuer_prozent": 0,   "ust_satz_standard": 0, "beschreibung": GELDTRANSIT_BESCHREIBUNG},
             # Issue #61 – Forderungsausfall
             {"name": "Forderungsausfall",                "kontenart": "Aufwand", "konto_skr03": "2400", "konto_skr04": "6930", "eks_kategorie": None,    "euer_zeile": 60,   "vorsteuer_prozent": 0,   "ust_satz_standard": 0},
             # Issue #106 – fehlende EÜR-Zeilen
@@ -4584,6 +5273,16 @@ def _setup_gobd_triggers() -> None:
                 'GoBD-Verstoß: Einträge im Änderungsprotokoll können nicht gelöscht werden.');
         END
         """,
+        # Issue #568 Stufe 2: Anhang einer festgeschriebenen Buchung bleibt erhalten
+        """
+        CREATE TRIGGER IF NOT EXISTS protect_journal_anhaenge_delete
+        BEFORE DELETE ON journal_anhaenge
+        WHEN (SELECT immutable FROM journal WHERE id = OLD.journal_id) = 1
+        BEGIN
+            SELECT RAISE(ABORT,
+                'GoBD-Verstoß: Belege einer festgeschriebenen Buchung können nicht entfernt werden.');
+        END
+        """,
     ]
     with engine.connect() as conn:
         for trigger_sql in triggers:
@@ -4612,9 +5311,15 @@ def _migrate_signaturen_sicher() -> None:
 
 @app.on_event("startup")
 def startup():
+    from utils import profil_zugang
+    profil_zugang.initialisiere()   # Issue #593: Freigabeschein verbrauchen, ggf. sperren
     _prüfe_wiederherstellung()   # Vor create_all – DB muss ggf. erst ersetzt werden
     Base.metadata.create_all(bind=engine)
     _run_migrations()
+    try:
+        _migrate_geheimnisse()   # Security-Audit F6: Klartext-Passwörter → Schlüsselbund
+    except Exception as _e:
+        logging.getLogger(__name__).warning("Passwörter nicht umgezogen: %s", _e)
     _migrate_kategorien()   # Fehlende Kategorien nachträglich eintragen
     _migrate_signaturen_sicher()   # Signaturen nachholen, Trigger IMMER anschliessend neu setzen
     db = SessionLocal()
@@ -4649,6 +5354,8 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=8002)
     parser.add_argument("--selbsttest", action="store_true",
                         help="Bibliotheken im gebündelten Sidecar laden und beenden (Build-Prüfung)")
+    parser.add_argument("--token-stdin", action="store_true",
+                        help="Sitzungstoken als erste Zeile von stdin lesen (so startet Tauri den Sidecar)")
     args = parser.parse_args()
     if args.selbsttest:
         # Issue #493: PyInstaller packt Datendateien nur auf Anweisung mit - ein Import kann im
@@ -4670,4 +5377,20 @@ if __name__ == "__main__":
             traceback.print_exc()
             print("[Selbsttest] FEHLER")
             sys.exit(1)
+    if args.token_stdin:
+        try:
+            sitzungstoken.aus_stdin()
+        except ValueError as e:
+            print(f"[Start] {e}", file=sys.stderr)
+            sys.exit(2)
+    if sitzungstoken.ist_gebuendelt() and not sitzungstoken.pruefung_aktiv():
+        # Ohne Token wäre die API für jeden lokalen Prozess offen – lieber gar nicht starten.
+        print("[Start] Kein Sitzungstoken erhalten – Backend wird nur von RechnungsFee gestartet.",
+              file=sys.stderr)
+        sys.exit(2)
+    if not sitzungstoken.pruefung_aktiv():
+        logging.getLogger(__name__).warning(
+            "Entwicklungsmodus ohne Sitzungstoken: API ohne Authentifizierung erreichbar "
+            "(RECHNUNGSFEE_TOKEN setzen, um die Prüfung zu testen)."
+        )
     uvicorn.run(app, host="127.0.0.1", port=args.port)

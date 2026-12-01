@@ -7,6 +7,7 @@ from datetime import date, datetime
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Dict, List, Optional
 from pydantic import BaseModel, field_validator, model_validator
+from utils.dokument_adressen import empfaenger_email
 
 
 # ---------------------------------------------------------------------------
@@ -56,6 +57,7 @@ class RechnungspositionCreate(BaseModel):
     # Issue #419 Phase 2: markiert eine automatisch generierte Abzugszeile (negierte Menge),
     # die eine Abschlagsrechnung in einer Schlussrechnung verrechnet.
     abschlag_rechnung_id: Optional[int] = None
+    leistungsdatum: Optional[date] = None  # Issue #594
 
     @field_validator("ust_satz")
     @classmethod
@@ -82,6 +84,7 @@ class RechnungspositionResponse(BaseModel):
     differenzbesteuerung: bool = False
     artikelcode: Optional[str] = None
     abschlag_rechnung_id: Optional[int] = None
+    leistungsdatum: Optional[date] = None  # Issue #594
 
     model_config = {"from_attributes": True}
 
@@ -122,12 +125,14 @@ class RechnungCreate(BaseModel):
     skonto_tage: Optional[int] = None
     dokument_typ: str = "Rechnung"
     lieferadresse_id: Optional[int] = None
+    empfaenger_adresse_id: Optional[int] = None  # Issue #495
     gueltig_bis: Optional[date] = None
     dokumentenpaket_id: Optional[int] = None
     ist_reverse_charge: bool = False
     ist_eu_lieferung: bool = False
     ist_drittland_leistung: bool = False
     ist_ausfuhrlieferung: bool = False
+    steuerfrei_4: bool = False  # Issue #492: steuerfreie Leistung nach § 4 UStG
     eingabemodus: str = "netto"  # netto|brutto - siehe Rechnung.eingabemodus (Issue #332)
     positionen: List[RechnungspositionCreate]
 
@@ -140,11 +145,13 @@ class RechnungCreate(BaseModel):
 
     @model_validator(mode="after")
     def check_eu_flags(self) -> "RechnungCreate":
-        if sum([self.ist_reverse_charge, self.ist_eu_lieferung, self.ist_drittland_leistung, self.ist_ausfuhrlieferung]) > 1:
+        if sum([self.ist_reverse_charge, self.ist_eu_lieferung, self.ist_drittland_leistung,
+                self.ist_ausfuhrlieferung, self.steuerfrei_4]) > 1:
             raise ValueError(
                 "Reverse Charge (EU-Dienstleistung), innergemeinschaftliche Lieferung (EU-Ware), "
-                "Drittland-Dienstleistung und Ausfuhrlieferung (Drittland-Ware) schließen sich "
-                "gegenseitig aus - bei gemischten Rechnungen bitte zwei Rechnungen erstellen."
+                "Drittland-Dienstleistung, Ausfuhrlieferung (Drittland-Ware) und steuerfreie "
+                "Leistung nach § 4 UStG schließen sich gegenseitig aus - bei gemischten "
+                "Rechnungen bitte zwei Rechnungen erstellen."
             )
         return self
 
@@ -222,6 +229,9 @@ class RechnungUpdate(BaseModel):
     externe_belegnr: Optional[str] = None
     kunden_bestellnummer: Optional[str] = None
     bemerkung_erechnung: Optional[str] = None
+    # Issue #495: fehlte - eine beim Bearbeiten gewählte Lieferadresse wurde verworfen
+    lieferadresse_id: Optional[int] = None
+    empfaenger_adresse_id: Optional[int] = None  # Issue #495: Standort im Adressfeld
     ist_entwurf: Optional[bool] = None
     skonto_prozent: Optional[Decimal] = None
     skonto_tage: Optional[int] = None
@@ -231,6 +241,7 @@ class RechnungUpdate(BaseModel):
     ist_eu_lieferung: Optional[bool] = None
     ist_drittland_leistung: Optional[bool] = None
     ist_ausfuhrlieferung: Optional[bool] = None
+    steuerfrei_4: Optional[bool] = None  # Issue #492
     eingabemodus: Optional[str] = None  # netto|brutto - siehe Rechnung.eingabemodus (Issue #332)
     rabatt_prozent: Optional[Decimal] = None
     rabatt_betrag: Optional[Decimal] = None
@@ -266,6 +277,7 @@ class RechnungVorschauRequest(BaseModel):
     ist_eu_lieferung: bool = False
     ist_drittland_leistung: bool = False
     ist_ausfuhrlieferung: bool = False
+    steuerfrei_4: bool = False  # Issue #492
 
     @field_validator("eingabemodus")
     @classmethod
@@ -320,6 +332,38 @@ class ZahlungKompakt(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class VerlaufEintrag(BaseModel):
+    """Issue #596: ein Ereignis im Dokumentverlauf (utils/dokument_verlauf.py)."""
+    id: int
+    zeitpunkt: datetime
+    art: str
+    kanal: str
+    kopie: bool = False
+    empfaenger: Optional[str] = None
+    betreff: Optional[str] = None
+    rechnung_id: Optional[int] = None
+    mahnung_id: Optional[int] = None
+    # nur im Partner-Verlauf (Kunden-/Lieferantenstamm) gefüllt
+    rechnungsnummer: Optional[str] = None
+    dokument_typ: Optional[str] = None
+    mahnnummer: Optional[str] = None
+
+    model_config = {"from_attributes": True}
+
+
+class AbschlagKompakt(BaseModel):
+    """Issue #597: Abschlagsrechnung zu einem Angebot/Auftrag (Detailansicht)."""
+    id: int
+    rechnungsnummer: Optional[str] = None
+    datum: date
+    brutto_gesamt: Decimal
+    bezahlt_betrag: Decimal = Decimal("0")
+    zahlungsstatus: Optional[str] = None
+    ist_entwurf: bool = False
+    storniert: bool = False
+    verrechnet_in_rechnung_id: Optional[int] = None
+
+
 class RechnungResponse(BaseModel):
     id: int
     typ: str
@@ -330,6 +374,7 @@ class RechnungResponse(BaseModel):
     kunde_name: Optional[str] = None
     kunde_email: Optional[str] = None
     kunde_zugferd_aktiv: bool = False
+    kunde_oeffentlich: bool = False  # Issue #530: XRechnung-XML als eigene Datei
     lieferant_id: Optional[int]
     lieferant_name: Optional[str] = None
     lieferant_email: Optional[str] = None
@@ -348,6 +393,8 @@ class RechnungResponse(BaseModel):
     zahlungsstatus: str
     zahlungsdatum: Optional[date]
     mahnstufe_aktuell: int = 0
+    altsystem_mahnstufe: int = 0                 # Migration 196
+    altsystem_gemahnt_am: Optional[date] = None
     notizen: Optional[str]
     einleitungstext: Optional[str] = None
     schlusstext: Optional[str] = None
@@ -367,8 +414,12 @@ class RechnungResponse(BaseModel):
     ist_eu_lieferung: bool = False
     ist_drittland_leistung: bool = False
     ist_ausfuhrlieferung: bool = False
+    steuerfrei_4: bool = False  # Issue #492
     ausgegeben: bool
     ausgegeben_am: Optional[datetime] = None
+    # Issue #596: Druck-/Versandverlauf und letzter Versand (Spalte „Versand“ in der Liste)
+    verlauf: List[VerlaufEintrag] = []
+    letzter_versand: Optional[VerlaufEintrag] = None
     positionen: List[RechnungspositionResponse] = []
     zahlungen: List[ZahlungKompakt] = []
     # Wie zahlungen, aber dokumentuebergreifend: bezieht bei einer Ersatzrechnungs-Kette
@@ -381,6 +432,7 @@ class RechnungResponse(BaseModel):
     storniert: bool
     storno_grund: Optional[str] = None
     storno_datum: Optional[date] = None
+    ausfall_datum: Optional[date] = None         # Forderungsausfall (uneinbringlich), Issue #497
     storno_rechnungsnummer: Optional[str] = None
     ersatzrechnung_id: Optional[int] = None         # auf stornierter Rechnung: welche Ersatzrechnung entstand
     ersatzrechnung_nr: Optional[str] = None         # wird in from_orm_extended befüllt
@@ -402,6 +454,7 @@ class RechnungResponse(BaseModel):
     linked_lieferschein_nr: Optional[str] = None   # nur bei genau 1 Lieferschein
     lieferadresse_id: Optional[int] = None
     lieferadresse_text: Optional[str] = None  # wird in from_orm_extended befüllt
+    empfaenger_adresse_id: Optional[int] = None
     # Angebote
     angebot_status: Optional[str] = None
     gueltig_bis: Optional[date] = None
@@ -437,6 +490,11 @@ class RechnungResponse(BaseModel):
     herkunft_auftrag_nr: Optional[str] = None
     herkunft_proforma_id: Optional[int] = None
     herkunft_proforma_nr: Optional[str] = None
+    # Issue #597: Abschlagsrechnung aus Angebot/Auftrag
+    abschlag_zu_dokument_id: Optional[int] = None   # auf Abschlagsrechnung: Herkunft
+    abschlag_zu_dokument_nr: Optional[str] = None   # wird in from_orm_extended befüllt
+    abschlag_zu_dokument_typ: Optional[str] = None  # wird in from_orm_extended befüllt
+    abschlaege: List[AbschlagKompakt] = []           # auf Angebot/Auftrag, wird in from_orm_extended befüllt
     erstellt_am: datetime
     aktualisiert_am: datetime
 
@@ -452,8 +510,10 @@ class RechnungResponse(BaseModel):
         if obj.kunde:
             parts = [obj.kunde.firmenname or "", obj.kunde.vorname or "", obj.kunde.nachname or ""]
             data.kunde_name = " ".join(p for p in parts if p) or None
-            data.kunde_email = obj.kunde.email
+            # Issue #495: Mailadresse der Filiale/des Standorts im Adressfeld, sonst die des Kunden
+            data.kunde_email = empfaenger_email(obj)
             data.kunde_zugferd_aktiv = bool(getattr(obj.kunde, "zugferd_aktiv", False))
+            data.kunde_oeffentlich = bool(getattr(obj.kunde, "oeffentlicher_auftraggeber", False))
         if obj.lieferant:
             parts = [obj.lieferant.firmenname or "", obj.lieferant.vorname or "", obj.lieferant.nachname or ""]
             data.lieferant_name = " ".join(p for p in parts if p) or None
@@ -504,14 +564,14 @@ class RechnungResponse(BaseModel):
         # Storno-Status je Zahlung (Issue #321-Fortsetzung): "STORNO "-Praefix + gesetztes
         # gruppe_id (laesst sich clientseitig nicht setzen, siehe journal.py._storno_infos)
         # statt reiner Beschreibungs-Textpruefung im Frontend.
-        _storno_wurzeln: set[int] = set()
+        # Storniert nur das Glied, dessen Belegnr. eine Gegenbuchung nennt (Issue #601).
+        from utils.storno_kette import ist_storno as _ist_storno, stornos_je_glied
         for _z in data.zahlungen_kette:
-            _z.ist_storno = _z.gruppe_id is not None and _z.beschreibung.startswith("STORNO ")
-            if _z.ist_storno:
-                _storno_wurzeln.add(_z.gruppe_id)
+            _z.ist_storno = _ist_storno(_z)
+        _storno_je_glied = stornos_je_glied(data.zahlungen_kette)
         for _z in data.zahlungen_kette:
             if not _z.ist_storno:
-                _z.storniert = (_z.gruppe_id or _z.id) in _storno_wurzeln
+                _z.storniert = (_z.gruppe_id or _z.id, _z.belegnr) in _storno_je_glied
         # Rechnungs-Kette (Original -> Storno -> Ersatzrechnung -> ...): unabhaengig von
         # Zahlungen/Journalbuchungen sichtbar, da die Verknuepfung ueber ersatzrechnung_id/
         # ersatz_fuer_rechnung_id direkt auf Dokumentebene liegt (Issue #304).
@@ -563,8 +623,8 @@ class RechnungResponse(BaseModel):
                         data.gutschrift_zu_rechnung_nr = original.rechnungsnummer if original else None
                 except Exception:
                     pass
-        if obj.lieferadresse_id and hasattr(obj, "_lieferadresse"):
-            la = obj._lieferadresse
+        if obj.lieferadresse_id:
+            la = obj.lieferadresse
             if la:
                 teile = [la.bezeichnung, la.z_hd,
                          " ".join(filter(None, [la.strasse, la.hausnummer])),
@@ -762,6 +822,27 @@ class RechnungResponse(BaseModel):
                             data.herkunft_proforma_nr = eltern_prf.rechnungsnummer
             except Exception:
                 pass
+        # Issue #597: Abschlagsrechnungen zu Angebot/Auftrag und Herkunft einer Abschlagsrechnung
+        try:
+            from sqlalchemy import inspect as _sa_inspect
+            session = _sa_inspect(obj).session
+            if session is not None:
+                _dt = getattr(obj, "dokument_typ", None)
+                if _dt in ("Angebot", "Auftrag"):
+                    from api.rechnungen import abschlaege_zu_dokument
+                    data.abschlaege = [AbschlagKompakt.model_validate(a, from_attributes=True)
+                                       for a in abschlaege_zu_dokument(session, obj)]
+                elif _dt == "Abschlagsrechnung" and obj.abschlag_zu_dokument_id:
+                    _quelle = session.get(obj.__class__, obj.abschlag_zu_dokument_id)
+                    if _quelle:
+                        data.abschlag_zu_dokument_nr = _quelle.rechnungsnummer
+                        data.abschlag_zu_dokument_typ = _quelle.dokument_typ
+        except Exception:
+            pass
+        # Issue #596
+        from utils.dokument_verlauf import VERSAND_ARTEN
+        versand = [v for v in data.verlauf if v.art in VERSAND_ARTEN]
+        data.letzter_versand = versand[-1] if versand else None
         return data
 
 
@@ -808,7 +889,6 @@ class AnalyseResponse(BaseModel):
     warnungen: List[str]
     positionen_modus: str = "netto"   # "netto" | "brutto"
     temp_url: Optional[str] = None
-    temp_path: Optional[str] = None
     lieferant_vorschlaege: List[LieferantVorschlag] = []
 
 
@@ -844,7 +924,7 @@ class BarZahlungCreate(BaseModel):
     @field_validator("zahlungsart")
     @classmethod
     def check_zahlungsart(cls, v: str) -> str:
-        if v not in ("Bar", "Karte", "PayPal", "Bank"):
+        if v not in ("Bar", "Karte", "PayPal", "Bank", "Privat"):  # Privat: Issue #470
             raise ValueError("zahlungsart muss Bar, Karte, PayPal oder Bank sein")
         return v
 

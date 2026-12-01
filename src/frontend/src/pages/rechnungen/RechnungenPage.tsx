@@ -1,28 +1,31 @@
 import { useState, useEffect, useRef, Fragment } from 'react'
 import { useAnsicht } from '../../hooks/useAnsicht'
 import { useSplitterBreite } from '../../hooks/useSplitterBreite'
+import { useDetailBreite } from '../../hooks/useDetailBreite'
+import { DetailTrennlinie } from '../../components/DetailTrennlinie'
 import { useSearchParams, useNavigate } from 'react-router-dom'
 import { listen } from '@tauri-apps/api/event'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   getRechnungen, getRechnung, createRechnung, updateRechnung, deleteRechnung, barZahlungErstellen,
-  stornoRechnung, finalisiereRechnung, createGutschrift, ersatzrechnungErstellen, forderungsausbuchenRechnung,
+  stornoRechnung, finalisiereRechnung, createGutschrift, ersatzrechnungErstellen, rechnungDuplizieren, forderungsausbuchenRechnung,
   getKundenguthaben, getLieferantenguthaben, forderungVerrechnen, gutschriftVerrechnen, type Forderung,
   getLieferscheine, rechnungAusLieferschein, sammelrechnungErstellen, lieferscheinAusRechnung,
   getLieferadressen, getOffeneAbschlaege, type OffenerAbschlag,
   getKunden, getLieferanten, getKategorien, getUnternehmen, getApiBase, isTauri, openUrl, openInPdfWindow, downloadPdfForMail,
+  getXRechnungUrl, speichereXRechnung, getEInvoiceAnsichtUrl, istXmlDatei,
   getRechnungenExportUrl, korrigiereZahlung,
   getUstSaetze, getKassenstand,
-  uploadBeleg, setzeRechnungExternErstellt, getLetzterSteuerfall, getBelegUrl, getBelegPdfaUrl, deleteBeleg, analysiereRechnung, analysiereRechnungPfad, dateiInSpeicher,
+  uploadBeleg, setzeRechnungExternErstellt, getLetzterSteuerfall, getBelegUrl, getBelegPdfaUrl, deleteBeleg, analysiereRechnung, leseGedroppteDatei, dateiInSpeicher,
   getBuchungsvorlage, erledigtVorlage,
-  getMahnwesenEinstellungen, getRechnungMahnungen,
+  getMahnwesenEinstellungen, getRechnungMahnungen, setzeAltsystemMahnstufe,
   getZugferdAnhaenge, uploadZugferdAnhang, deleteZugferdAnhang,
-  type Rechnung, type RechnungCreate, type RechnungspositionCreate, type BarZahlungCreate, type BarZahlungResult,
+  STEUERBEFREIUNGEN_4, type Rechnung, type RechnungCreate, type RechnungUpdate, type RechnungspositionCreate, type BarZahlungCreate, type BarZahlungResult,
   getPostfachEingang, postfachAbrufen, postfachVerwerfen, postfachUebernommen, postfachDateiPfad, ladePostfachDatei,
   type PostfachEintrag, type PostfachAbrufErgebnis,
   type ArtikelSuche, type ArtikelTyp, type AnalyseErgebnis, type LieferantVorschlag, type ZahlungSplitPosition, type ZahlungKompakt,
   type RechnungVorschauRequest,
-  dokumentPdfUrl, oeffnePaketVorschau, getDokumentenPakete,
+  dokumentPdfUrl, oeffnePaketVorschau, getDokumentenPakete, meldeVerlauf,
 } from '../../api/client'
 import { useRechnungVorschau } from '../../hooks/useRechnungVorschau'
 import { InfoTooltip } from '../../components/InfoTooltip'
@@ -32,20 +35,36 @@ import { KundeErstellenModal } from '../../components/KundeErstellenModal'
 import { ArtikelFormModal } from '../artikel/ArtikelPage'
 import { ArtikelAutocomplete } from '../../components/ArtikelAutocomplete'
 import { MailDialog } from '../../components/MailDialog'
+import { VersandSymbol, VerlaufListe } from '../../components/DokumentVerlauf'
 import { ThunderbirdInstallHinweis } from '../../components/ThunderbirdInstallHinweis'
 import { sendeUeberThunderbird, ThunderbirdNichtGefundenError, paketAnhaenge } from '../../utils/thunderbirdVersand'
 import { PaketMailtoWarnung } from '../../components/PaketMailtoWarnung'
 import { StammdatenCombobox } from '../../components/StammdatenCombobox'
+import { LieferadresseAuswahl, RechnungsadresseAuswahl } from '../../components/EmpfaengerAuswahl'
 import { DateInput } from '../../components/DateInput'
+import { useRechnungsdatumFrage } from '../../hooks/useRechnungsdatumFrage'
 import { getKontorahmenModus, katLabel, KONTORAHMEN_LS_KEY, type KontorahmenModus } from '../../utils/kontorahmen'
 import { istEuLand } from '../../utils/laender'
 import { letzteZahlungsdatumWahl, merkeZahlungsdatumWahl } from '../../utils/zahlungsdatumWahl'
+import { letzteZahlungsart, merkeZahlungsart } from '../../utils/zahlungsartWahl'
 import { LandCombobox } from '../../components/LandCombobox'
 import { rechnungenFilter, lieferscheinFilter, abschlagFilter } from '../../store/filterStore'
+import MarkdownTextfeld from '../../components/MarkdownTextfeld'
 
 // ---------------------------------------------------------------------------
 // Hilfsfunktionen
 // ---------------------------------------------------------------------------
+
+// Issue #567: Erlös-Kategorien, die RechnungsFee selbst wählt (Steuersatz/Steuerfall-Haken) oder
+// die nicht aus einer Rechnung entstehen - nicht als Positionskategorie anbieten.
+// Gegenstück im Backend: api/rechnungen.py AUSGANG_KATEGORIEN_NICHT_WAEHLBAR.
+const AUSGANG_KATEGORIEN_NICHT_WAEHLBAR = new Set([
+  'Betriebseinnahmen', 'Betriebseinnahmen (7%)', 'Betriebseinnahmen (0%)',
+  'Betriebseinnahmen (Kleinunternehmer)', 'Differenzbesteuerung (§25a)',
+  'Innergemeinschaftliche Lieferungen', 'Nicht steuerbare Auslandsumsätze (Drittland)',
+  'Steuerfreie Ausfuhrlieferungen (Drittland)',
+  'Gewährte Skonti', 'Umsatzsteuer-Erstattung FA', 'Vorsteuererstattung FA',
+])
 
 function formatMenge(v: string | number): string {
   const n = parseFloat(String(v).replace(',', '.'))
@@ -92,21 +111,8 @@ function heuteIso(): string {
   return new Date().toISOString().slice(0, 10)
 }
 
-// Issue #485: Beim Finalisieren eines älteren Entwurfs nachfragen, ob das Rechnungsdatum auf
-// heute gesetzt werden soll - nie stillschweigend, weil bewusst rückdatiert nacherfasst werden
-// kann. true = auf heute setzen. Datumsvergleich als ISO-String (yyyy-mm-dd).
-function frageRechnungsdatumAufHeute(datum: string, leistungBis?: string | null): boolean {
-  const heute = heuteIso()
-  if (!datum || datum >= heute) return false
-  const de = (iso: string) => iso.split('-').reverse().join('.')
-  let text = `Das Rechnungsdatum ist der ${de(datum)}. Soll es beim Finalisieren auf heute (${de(heute)}) gesetzt werden?`
-  if (leistungBis && leistungBis > datum) {
-    text += `\n\nAchtung: Der Leistungszeitraum endet erst am ${de(leistungBis)}, also nach dem bisherigen Rechnungsdatum.`
-  }
-  text += '\n\nDie Fälligkeit verschiebt sich um dieselbe Anzahl Tage.\n\nOK = auf heute setzen\nAbbrechen = Datum beibehalten'
-  return window.confirm(text)
-}
-
+// Issue #485/#531: Nachfrage „Rechnungsdatum auf heute?“ beim Finalisieren - siehe
+// hooks/useRechnungsdatumFrage.tsx (eigener Dialog statt window.confirm)
 function verschiebeIso(iso: string, vonIso: string, bisIso: string): string {
   const tage = (Date.parse(bisIso) - Date.parse(vonIso)) / 86_400_000
   const d = new Date(Date.parse(iso) + tage * 86_400_000)
@@ -565,7 +571,7 @@ function ZahlungsDialog({
     if (wahl === 'leistungsdatum' && leistungsdatum) return leistungsdatum
     return heuteIso()
   })
-  const [zahlungsart, setZahlungsart] = useState<'Bar' | 'Karte' | 'PayPal' | 'Bank'>('Bar')
+  const [zahlungsart, setZahlungsart] = useState<'Bar' | 'Karte' | 'PayPal' | 'Bank' | 'Privat'>(() => letzteZahlungsart())
   const [beschreibung, setBeschreibung] = useState('')
   const [fehler, setFehler] = useState<string | null>(null)
 
@@ -696,6 +702,7 @@ function ZahlungsDialog({
       }
     }
 
+    merkeZahlungsart(zahlungsart)
     mutation.mutate(payload)
   }
 
@@ -855,7 +862,10 @@ function ZahlungsDialog({
           <div>
             <label className="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-1">Zahlungsart</label>
             <div className="flex rounded-lg border border-slate-300 dark:border-slate-600 overflow-hidden text-sm">
-              {([['Bar', 'Bar'], ['Karte', 'Karte'], ['PayPal', 'PayPal'], ['Bank', 'Bank']] as const).map(([val, label]) => (
+              {((rechnung.typ === 'eingang' && !istGutschrift
+                ? [['Bar', 'Bar'], ['Karte', 'Karte'], ['PayPal', 'PayPal'], ['Bank', 'Bank'], ['Privat', 'Privat bezahlt']]
+                : [['Bar', 'Bar'], ['Karte', 'Karte'], ['PayPal', 'PayPal'], ['Bank', 'Bank']]
+              ) as ['Bar' | 'Karte' | 'PayPal' | 'Bank' | 'Privat', string][]).map(([val, label]) => (
                 <button
                   key={val}
                   type="button"
@@ -1062,6 +1072,83 @@ function ZahlungsDialog({
 // Rechnungs-Detail
 // ---------------------------------------------------------------------------
 
+// Importierte/extern erstellte Ausgangsrechnung: im Altsystem bereits verschickte Mahnstufe
+// festhalten, damit die Zählung dort weitergeht (Migration 196). Nur bis zur ersten Mahnung in
+// RechnungsFee änderbar.
+function AltsystemMahnstufe({ rechnung }: { rechnung: Rechnung }) {
+  const qc = useQueryClient()
+  const { data: einst } = useQuery({
+    queryKey: ['mahnwesen-einstellungen'],
+    queryFn: getMahnwesenEinstellungen,
+    staleTime: 1000 * 60 * 5,
+  })
+  const { data: mahnungen = [] } = useQuery({
+    queryKey: ['rechnung-mahnungen', rechnung.id],
+    queryFn: () => getRechnungMahnungen(rechnung.id),
+    enabled: !!einst?.aktiv,
+  })
+  const [stufe, setStufe] = useState(String(rechnung.altsystem_mahnstufe ?? 0))
+  const [datum, setDatum] = useState(rechnung.altsystem_gemahnt_am ?? '')
+  const [fehler, setFehler] = useState<string | null>(null)
+  const mut = useMutation({
+    mutationFn: () => setzeAltsystemMahnstufe(rechnung.id, Number(stufe), Number(stufe) > 0 ? (datum || null) : null),
+    onSuccess: () => {
+      setFehler(null)
+      qc.invalidateQueries({ queryKey: ['rechnungen'] })
+      qc.invalidateQueries({ queryKey: ['mahnwesen-kunden'] })
+      qc.invalidateQueries({ queryKey: ['mahnwesen-faellig'] })
+    },
+    onError: (e: Error) => setFehler(e.message),
+  })
+  if (!einst?.aktiv) return null
+  const stufen = [...(einst.mahnstufen ?? [])].sort((a, b) => a.stufe - b.stufe)
+  const bezeichnung = (n: number) => stufen.find((s) => s.stufe === n)?.bezeichnung ?? `Stufe ${n}`
+  if (mahnungen.length > 0) {
+    return rechnung.altsystem_mahnstufe ? (
+      <p className="mt-2 text-xs">
+        Im Altsystem bereits gemahnt: {bezeichnung(rechnung.altsystem_mahnstufe)}
+        {rechnung.altsystem_gemahnt_am && <> am {formatDatum(rechnung.altsystem_gemahnt_am)}</>}
+      </p>
+    ) : null
+  }
+  const geaendert = stufe !== String(rechnung.altsystem_mahnstufe ?? 0) || datum !== (rechnung.altsystem_gemahnt_am ?? '')
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+      <label htmlFor="altsystem-stufe">Im Altsystem bereits gemahnt:</label>
+      <select
+        id="altsystem-stufe"
+        value={stufe}
+        onChange={(e) => setStufe(e.target.value)}
+        className="border border-amber-300 dark:border-amber-700 rounded px-1.5 py-0.5 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100"
+      >
+        <option value="0">nein</option>
+        {stufen.map((s) => <option key={s.id} value={s.stufe}>{s.bezeichnung}</option>)}
+      </select>
+      {stufe !== '0' && (
+        <>
+          <span>am</span>
+          <DateInput
+            value={datum}
+            onChange={setDatum}
+            className="border border-amber-300 dark:border-amber-700 rounded px-1.5 py-0.5 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100"
+          />
+        </>
+      )}
+      {geaendert && (
+        <button
+          type="button"
+          onClick={() => mut.mutate()}
+          disabled={mut.isPending || (stufe !== '0' && !datum)}
+          className="rounded bg-amber-600 px-2 py-0.5 font-medium text-white hover:bg-amber-700 disabled:opacity-50"
+        >
+          Speichern
+        </button>
+      )}
+      {fehler && <p role="alert" className="w-full text-red-600 dark:text-red-400">{fehler}</p>}
+    </div>
+  )
+}
+
 function RechnungMahnungenSection({ rechnung, navigate }: { rechnung: Rechnung; navigate: ReturnType<typeof useNavigate> }) {
   const { data: einst } = useQuery({
     queryKey: ['mahnwesen-einstellungen'],
@@ -1165,6 +1252,7 @@ function RechnungDetail({
   const [korrigiereZahlungId, setKorrigiereZahlungId] = useState<number | null>(null)
   const [korrigiereDatum, setKorrigiereDatum] = useState('')
   const [korrigiereBetrag, setKorrigiereBetrag] = useState('')
+  const [korrigiereZahlungsart, setKorrigiereZahlungsart] = useState('')  // Issue #576
   const [aufgeklappteGruppen, setAufgeklappteGruppen] = useState<Set<number>>(new Set())
   const qc = useQueryClient()
 
@@ -1177,6 +1265,10 @@ function RechnungDetail({
     onError: (e: Error) => setBelegFehler(e.message),
   })
 
+  // Issue #575: wie beleg_festgeschrieben() im Backend
+  const belegFestgeschrieben = !!rechnung.beleg && !rechnung.ist_entwurf
+    && !['Angebot', 'Auftrag', 'Proforma'].includes(rechnung.dokument_typ ?? '')
+
   const belegDeleteMutation = useMutation({
     mutationFn: () => deleteBeleg(rechnung.id),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['rechnungen'] }),
@@ -1186,7 +1278,10 @@ function RechnungDetail({
   const [zugferdAnhangFehler, setZugferdAnhangFehler] = useState<string | null>(null)
 
   const korrigiereZahlungMutation = useMutation({
-    mutationFn: () => korrigiereZahlung(rechnung.id, korrigiereZahlungId!, korrigiereDatum, korrigiereBetrag || undefined),
+    mutationFn: () => korrigiereZahlung(
+      rechnung.id, korrigiereZahlungId!, korrigiereDatum, korrigiereBetrag || undefined,
+      (korrigiereZahlungsart || undefined) as 'Bar' | 'Karte' | 'Bank' | 'PayPal' | 'Privat' | undefined,
+    ),
     onSuccess: (r) => {
       setKorrigiereZahlungId(null)
       qc.invalidateQueries({ queryKey: ['rechnungen'] })
@@ -1202,6 +1297,10 @@ function RechnungDetail({
   async function _openBelegPdfa() {
     const url = await getBelegPdfaUrl(rechnung.id)
     await openUrl(url)
+  }
+  // Issue #598: E-Rechnung lesbar anzeigen (eigene Rechnung bzw. XML-Beleg)
+  async function _openEInvoiceAnsicht(pfad: string) {
+    await openUrl(await getEInvoiceAnsichtUrl(pfad))
   }
   const { data: unternehmen } = useQuery({ queryKey: ['unternehmen'], queryFn: getUnternehmen, staleTime: 1000 * 60 * 10 })
   // Kategorien für den Kategorie-Tooltip an den Positionen - bewusst alle (nicht nur aktive),
@@ -1340,6 +1439,7 @@ function RechnungDetail({
     stornoMutation.mutate(grund)
   }
 
+  const [frageDatum, datumDialog] = useRechnungsdatumFrage()
   const finalisiereMutation = useMutation({
     mutationFn: (datumHeute: boolean) => finalisiereRechnung(rechnung.id, datumHeute),
     onSuccess: (updated) => {
@@ -1369,6 +1469,18 @@ function RechnungDetail({
     onError: (e: Error) => setFehler(e.message),
   })
 
+  // Issue #560: neue Rechnung nach dem Muster dieser – öffnet den Entwurf direkt zum Bearbeiten
+  const [zeigDuplizieren, setZeigDuplizieren] = useState(false)
+  const duplizierenMutation = useMutation({
+    mutationFn: (mitPositionen: boolean) => rechnungDuplizieren(rechnung.id, mitPositionen),
+    onSuccess: (neu) => {
+      setZeigDuplizieren(false)
+      qc.invalidateQueries({ queryKey: ['rechnungen'] })
+      onErsatzrechnungCreated?.(neu)
+    },
+    onError: (e: Error) => setFehler(e.message),
+  })
+
   const forderungsausfallMutation = useMutation({
     mutationFn: () => forderungsausbuchenRechnung(rechnung.id),
     onSuccess: () => {
@@ -1393,6 +1505,7 @@ function RechnungDetail({
   async function handleDrucken() {
     const base = await getApiBase()
     const url = dokumentPdfUrl(base, rechnung)
+    if (!rechnung.ist_entwurf) void meldeVerlauf(rechnung.id, { art: 'gedruckt', kanal: 'druck', kopie: rechnung.ausgegeben })
     // Archivierung passiert serverseitig beim Laden der URL, unabhängig vom Aufrufer -
     // kurze Verzögerung damit die Liste den neuen "ausgegeben"-Status zuverlässig zeigt.
     setTimeout(() => qc.invalidateQueries({ queryKey: ['rechnungen'] }), 1500)
@@ -1406,16 +1519,21 @@ function RechnungDetail({
 
   async function handlePdfOeffnen() {
     const base = await getApiBase()
+    if (!rechnung.ist_entwurf) void meldeVerlauf(rechnung.id, { art: 'pdf', kanal: 'druck', kopie: rechnung.ausgegeben })
     setTimeout(() => qc.invalidateQueries({ queryKey: ['rechnungen'] }), 1500)
     _zeigePdf(dokumentPdfUrl(base, rechnung), 'Rechnung')
   }
 
-  async function handleAnsehen() {
+  /** stornorechnung=true: die Stornorechnung statt des Originals ansehen (Issue #595) */
+  async function handleAnsehen(stornorechnung = false) {
     const base = await getApiBase()
     if (isTauri()) {
-      openInPdfWindow(`${base}/rechnungen/${rechnung.id}/pdf-ansehen`, rechnung.rechnungsnummer ?? 'Dokument')
+      openInPdfWindow(
+        `${base}/rechnungen/${rechnung.id}/pdf-ansehen${stornorechnung ? '?stornorechnung=true' : ''}`,
+        (stornorechnung ? rechnung.storno_rechnungsnummer : null) ?? rechnung.rechnungsnummer ?? 'Dokument',
+      )
     } else {
-      window.open(dokumentPdfUrl(base, rechnung, '?nur_ansehen=true'), '_blank')
+      window.open(dokumentPdfUrl(base, rechnung, `?nur_ansehen=true${stornorechnung ? '&stornorechnung=true' : ''}`), '_blank')
     }
   }
 
@@ -1437,11 +1555,18 @@ function RechnungDetail({
         .replace(/\{firmenname\}/g, firmenname)
     }
 
-    const betreffVorlage = unternehmen?.mail_betreff_vorlage ?? 'Rechnung {rechnungsnummer}'
+    // Issue #570: Lieferschein hat keinen Betrag und keine eigenen Mailvorlagen - nicht die
+    // Rechnungsvorlage verwenden
+    const istLieferschein = rechnung.dokument_typ === 'Lieferschein'
+    const betreffVorlage = istLieferschein
+      ? 'Lieferschein {rechnungsnummer}'
+      : unternehmen?.mail_betreff_vorlage ?? 'Rechnung {rechnungsnummer}'
     const subjectText = ersetze(betreffVorlage)
 
-    const standardText = `Anbei die Rechnung vom ${datumDe}.\n\nRechnungsnr.: ${rechnung.rechnungsnummer ?? '—'}\nBetrag: ${formatEuro(rechnung.brutto_gesamt)}\n\nBitte die beigefügte PDF-Datei als Anhang einfügen.`
-    const textVorlage = unternehmen?.mail_text_vorlage ?? standardText
+    const standardText = istLieferschein
+      ? `Anbei der Lieferschein vom ${datumDe}.\n\nLieferschein-Nr.: ${rechnung.rechnungsnummer ?? '—'}\n\nBitte die beigefügte PDF-Datei als Anhang einfügen.`
+      : `Anbei die Rechnung vom ${datumDe}.\n\nRechnungsnr.: ${rechnung.rechnungsnummer ?? '—'}\nBetrag: ${formatEuro(rechnung.brutto_gesamt)}\n\nBitte die beigefügte PDF-Datei als Anhang einfügen.`
+    const textVorlage = istLieferschein ? standardText : unternehmen?.mail_text_vorlage ?? standardText
     let bodyText = ersetze(textVorlage)
     if (unternehmen?.mail_signatur) {
       bodyText += `\n\n${unternehmen.mail_signatur}`
@@ -1450,6 +1575,8 @@ function RechnungDetail({
   }
 
   async function handleMail() {
+    const istXRechnung = rechnung.typ === 'ausgang' && !!rechnung.kunde_oeffentlich && !rechnung.ist_entwurf
+      && !rechnung.storniert && (rechnung.dokument_typ === 'Rechnung' || rechnung.dokument_typ === 'Abschlagsrechnung')
     if (unternehmen?.thunderbird_aktiv) {
       const email = partnerEmail || mailAdresse.trim()
       if (!email) { setZeigMailEingabe(true); return }
@@ -1459,14 +1586,22 @@ function RechnungDetail({
       try {
         const base = await getApiBase()
         const { subjectText, bodyText } = berechneBetreffUndText()
+        // Issue #530: an öffentliche Auftraggeber zuerst die XRechnung-XML (das Original)
+        const xmlAnhang = istXRechnung
+          ? [{ url: await getXRechnungUrl(rechnung.id), dateiname: `XRechnung_${(rechnung.rechnungsnummer ?? String(rechnung.id)).replace(/[/ ]/g, '_')}.xml` }]
+          : []
         await sendeUeberThunderbird({
           an: email,
           betreff: subjectText,
           text: bodyText,
-          anhaenge: [{
+          anhaenge: [...xmlAnhang, {
             url: `${base}/rechnungen/${rechnung.id}/pdf?download=1`,
-            dateiname: `Rechnung_${rechnung.rechnungsnummer ?? rechnung.id}.pdf`,
+            dateiname: `${rechnung.dokument_typ === 'Lieferschein' ? 'Lieferschein' : 'Rechnung'}_${rechnung.rechnungsnummer ?? rechnung.id}.pdf`,
           }, ...(await paketAnhaenge(rechnung.dokumentenpaket_id))],
+        })
+        await meldeVerlauf(rechnung.id, {
+          art: 'mail_uebergeben', kanal: 'thunderbird', kopie: rechnung.ausgegeben,
+          empfaenger: email, betreff: subjectText,
         })
         qc.invalidateQueries({ queryKey: ['rechnungen'] })
         setZeigMailEingabe(false)
@@ -1491,9 +1626,13 @@ function RechnungDetail({
     setPdfLaeuft(true)
     setPdfHinweis(false)
     try {
+      if (istXRechnung) await speichereXRechnung(rechnung.id, rechnung.rechnungsnummer)
       await downloadPdfForMail(rechnung.id)
       setPdfHinweis(true)
       qc.invalidateQueries({ queryKey: ['rechnungen'] })
+    } catch (e) {
+      setFehler(e instanceof Error ? e.message : 'Dateien konnten nicht erzeugt werden')
+      return
     } finally {
       setPdfLaeuft(false)
     }
@@ -1507,6 +1646,11 @@ function RechnungDetail({
     } else {
       window.location.href = mailtoUrl
     }
+    await meldeVerlauf(rechnung.id, {
+      art: 'mail_uebergeben', kanal: 'mailprogramm', kopie: rechnung.ausgegeben,
+      empfaenger: email, betreff: subjectText,
+    })
+    qc.invalidateQueries({ queryKey: ['rechnungen'] })
     setZeigMailEingabe(false)
     setMailAdresse('')
     setZeigSmtpHinweis(true)
@@ -1515,9 +1659,10 @@ function RechnungDetail({
 
   return (
     <div className="border-l border-slate-200 dark:border-slate-700 h-full overflow-auto flex flex-col">
+      {datumDialog}
       <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-700 flex items-center justify-between">
         <div>
-          <p className="font-semibold text-slate-800 dark:text-slate-100">{rechnung.rechnungsnummer ?? '(keine Nummer)'}</p>
+          <p className="font-semibold text-slate-800 dark:text-slate-100">{rechnung.rechnungsnummer ?? (rechnung.ist_entwurf ? 'Entwurf – Nummer beim Finalisieren' : '(keine Nummer)')}</p>
           <p className="text-xs text-slate-400 dark:text-slate-500">{rechnung.typ === 'ausgang' ? 'Ausgangsrechnung' : 'Eingangsrechnung'}</p>
         </div>
         <button onClick={onClose} className="text-slate-400 hover:text-slate-600 dark:text-slate-500 dark:hover:text-slate-300 text-xl">×</button>
@@ -1529,7 +1674,8 @@ function RechnungDetail({
             {rechnung.import_quelle === 'extern'
               ? 'Extern erstellt – das Original liegt außerhalb von RechnungsFee.'
               : 'Importiert – Original im Altsystem.'}{' '}
-            Diese Rechnung bleibt als offener Posten sichtbar, kann aber nicht neu als PDF erzeugt, versendet oder gemahnt werden. Original und ggf. Berichtigung kannst du unten als Beleg anhängen.
+            Diese Rechnung bleibt als offener Posten sichtbar und kann gemahnt werden, aber nicht neu als PDF erzeugt oder versendet werden. Original und ggf. Berichtigung kannst du unten als Beleg anhängen – eine Mahnung schickt dann das Original als Rechnungsanhang mit.
+            {rechnung.typ === 'ausgang' && <AltsystemMahnstufe rechnung={rechnung} />}
           </div>
         )}
 
@@ -1541,7 +1687,7 @@ function RechnungDetail({
               onClick={() => {
                 const setzen = !rechnung.import_quelle
                 const frage = setzen
-                  ? 'Diese Rechnung als extern erstellt kennzeichnen? RechnungsFee erzeugt dafür dann kein eigenes PDF mehr, versendet und mahnt sie nicht – maßgeblich ist dein Original.'
+                  ? 'Diese Rechnung als extern erstellt kennzeichnen? RechnungsFee erzeugt dafür dann kein eigenes PDF mehr und versendet sie nicht – maßgeblich ist dein Original. Mahnen bleibt möglich.'
                   : 'Kennzeichnung „extern erstellt" entfernen? Danach kann RechnungsFee wieder ein eigenes PDF erzeugen und versenden.'
                 if (window.confirm(frage)) externMutation.mutate(setzen)
               }}
@@ -1555,7 +1701,30 @@ function RechnungDetail({
 
         {/* Aktionsleiste */}
         <div className="flex flex-wrap gap-2">
-          {rechnung.import_quelle ? (
+          {rechnung.typ === 'eingang' && !rechnung.import_quelle ? (
+            // Issue #591: Eingangsrechnung = Dokument des Lieferanten - kein eigenes Rechnungs-PDF,
+            // kein Druck als „Original“, kein Versand. Mit Beleg das Original, sonst ein Erfassungsblatt.
+            rechnung.beleg ? (
+              <button
+                onClick={_openBeleg}
+                className="flex items-center gap-1.5 px-3 py-1.5 text-sm border border-slate-300 dark:border-slate-600 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300"
+              >
+                📄 Original öffnen
+              </button>
+            ) : (
+              <button
+                onClick={async () => {
+                  const url = dokumentPdfUrl(await getApiBase(), rechnung)
+                  if (isTauri()) openInPdfWindow(url, 'Erfassungsblatt')
+                  else window.open(url, '_blank')
+                }}
+                title="Internes Blatt mit den erfassten Daten – das Original des Lieferanten ist noch nicht als Beleg angehängt"
+                className="flex items-center gap-1.5 px-3 py-1.5 text-sm border border-slate-300 dark:border-slate-600 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300"
+              >
+                📄 Erfassungsblatt
+              </button>
+            )
+          ) : rechnung.import_quelle ? (
             <span className="self-center text-xs text-amber-700 dark:text-amber-300">
               PDF- und Mailversand gesperrt – {rechnung.import_quelle === 'extern' ? 'Original extern erstellt' : 'Original im Altsystem'}
             </span>
@@ -1569,11 +1738,19 @@ function RechnungDetail({
           ) : (
             <>
               <button
-                onClick={handleAnsehen}
+                onClick={() => handleAnsehen()}
                 className="flex items-center gap-1.5 px-3 py-1.5 text-sm border border-slate-300 dark:border-slate-600 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-500 dark:text-slate-400"
               >
-                👁 Ansehen
+                👁 {rechnung.storniert && rechnung.dokument_typ === 'Rechnung' ? 'Original ansehen' : 'Ansehen'}
               </button>
+              {rechnung.storniert && rechnung.dokument_typ === 'Rechnung' && (
+                <button
+                  onClick={() => handleAnsehen(true)}
+                  className="flex items-center gap-1.5 px-3 py-1.5 text-sm border border-slate-300 dark:border-slate-600 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-500 dark:text-slate-400"
+                >
+                  👁 Stornorechnung ansehen
+                </button>
+              )}
               <button
                 onClick={handleDrucken}
                 className="flex items-center gap-1.5 px-3 py-1.5 text-sm border border-slate-300 dark:border-slate-600 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300"
@@ -1663,14 +1840,51 @@ function RechnungDetail({
           {rechnung.zahlungsstatus === 'uneinbringlich' && rechnung.dokument_typ !== 'Lieferschein' && (
             <span className="self-center text-xs text-slate-400 dark:text-slate-500 italic">Uneinbringlich ausgebucht</span>
           )}
-          {rechnung.storniert && rechnung.typ === 'ausgang' && rechnung.dokument_typ === 'Rechnung' && !rechnung.ersatzrechnung_id && (
+          {rechnung.storniert && rechnung.dokument_typ === 'Rechnung' && !rechnung.ersatzrechnung_id && (
             <button
               onClick={() => ersatzrechnungMutation.mutate()}
               disabled={ersatzrechnungMutation.isPending}
+              title={rechnung.typ === 'eingang' ? 'Entwurf mit Lieferant, Positionen und Kategorie aus dieser Rechnung – Rechnungsnummer des Lieferanten, Datum und Beleg trägst du ein' : undefined}
               className="flex items-center gap-1.5 px-3 py-1.5 text-sm border border-green-300 dark:border-green-700 rounded-lg hover:bg-green-50 dark:hover:bg-green-950 text-green-700 dark:text-green-400 font-medium disabled:opacity-50"
             >
-              {ersatzrechnungMutation.isPending ? '…' : '→ Ersatzrechnung erstellen'}
+              {ersatzrechnungMutation.isPending ? '…' : rechnung.typ === 'eingang' ? '→ Korrigierte Rechnung erfassen' : '→ Ersatzrechnung erstellen'}
             </button>
+          )}
+          {rechnung.typ === 'ausgang' && rechnung.dokument_typ === 'Rechnung' && !zeigStornoEingabe && !zeigForderungsausfall && (
+            zeigDuplizieren ? (
+              <span className="flex items-center gap-1.5 text-sm">
+                <span className="text-slate-500 dark:text-slate-400">Positionen übernehmen?</span>
+                <button
+                  onClick={() => duplizierenMutation.mutate(true)}
+                  disabled={duplizierenMutation.isPending}
+                  className="px-2.5 py-1 border border-blue-300 dark:border-blue-700 rounded-lg hover:bg-blue-50 dark:hover:bg-blue-950 text-blue-700 dark:text-blue-400 disabled:opacity-50"
+                >
+                  Ja
+                </button>
+                <button
+                  onClick={() => duplizierenMutation.mutate(false)}
+                  disabled={duplizierenMutation.isPending}
+                  className="px-2.5 py-1 border border-slate-300 dark:border-slate-600 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 disabled:opacity-50"
+                >
+                  Nein
+                </button>
+                <button
+                  onClick={() => setZeigDuplizieren(false)}
+                  className="px-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                  title="Abbrechen" aria-label="Duplizieren abbrechen"
+                >
+                  ✕
+                </button>
+              </span>
+            ) : (
+              <button
+                onClick={() => setZeigDuplizieren(true)}
+                className="flex items-center gap-1.5 px-3 py-1.5 text-sm border border-slate-300 dark:border-slate-600 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300"
+                title="Neue Rechnung nach dem Muster dieser anlegen (Datum heute)"
+              >
+                ⧉ Duplizieren
+              </button>
+            )
           )}
           {rechnung.ersatzrechnung_id && (
             <button
@@ -1742,7 +1956,7 @@ function RechnungDetail({
         {zeigMailDialog && (
           <MailDialog
             dokument={rechnung}
-            dokumentTyp={rechnung.dokument_typ === 'Gutschrift' ? 'Rechnung' : (rechnung.dokument_typ as any) ?? 'Rechnung'}
+            dokumentTyp={rechnung.dokument_typ === 'Lieferschein' ? 'Lieferschein' : 'Rechnung'}
             unternehmen={unternehmen}
             onClose={() => { setZeigMailDialog(false); qc.invalidateQueries({ queryKey: ['rechnungen'] }) }}
           />
@@ -1854,6 +2068,12 @@ function RechnungDetail({
             <p className="text-xs text-slate-500 dark:text-slate-400">
               Restbetrag: <strong>{formatEuro(Math.abs(parseFloat(rechnung.brutto_gesamt) - parseFloat(rechnung.bezahlt_betrag)))}</strong> – wird ohne Buchung als uneinbringlich markiert (Ist-Versteuerung: nie gezahltes Geld wurde nie versteuert)
             </p>
+            {/* Stichtag = CUTOVER_DATUM in utils/zm_meldezeitraum.py (Issue #497) */}
+            {(rechnung.ist_eu_lieferung || rechnung.ist_reverse_charge) && rechnung.dokument_typ !== 'Abschlagsrechnung' && rechnung.datum >= '2027-01-01' && (
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Zusammenfassende Meldung und UStVA (Kennzahl 41/21) werden im Monat des Ausfalls um den offenen Betrag berichtigt (§17 Abs. 2 Nr. 1 UStG); eine spätere Zahlung meldet wieder in ihrem Monat.
+              </p>
+            )}
             <div className="flex gap-2 pt-0.5">
               <button
                 onClick={() => forderungsausfallMutation.mutate()}
@@ -1883,7 +2103,7 @@ function RechnungDetail({
               <InfoTooltip text="Entwürfe sind noch nicht rechtsverbindlich und können bearbeitet oder gelöscht werden. Erst nach dem Finalisieren erhält die Rechnung ihre offizielle Nummer – danach ist keine Bearbeitung mehr möglich. Entwürfe können nicht kassiert werden." />
             </span>
             <button
-              onClick={() => {
+              onClick={async () => {
                 const kategorieFehlt = rechnung.typ === 'eingang' && !rechnung.kategorie_id &&
                   !rechnung.positionen.every((p) => p.kategorie_id != null)
                 if (kategorieFehlt && !window.confirm(
@@ -1898,8 +2118,10 @@ function RechnungDetail({
                   'Weder Steuernummer noch USt-IdNr. sind in den Unternehmensdaten hinterlegt. Beides zusammen ist eine Pflichtangabe auf Rechnungen (§14 Abs. 4 UStG) – ohne sie ist die Rechnung formal unvollständig und dem Kunden droht im Zweifel der Vorsteuerabzug verwehrt zu werden, bis eine berichtigte Fassung vorliegt.\n\nTrotzdem jetzt finalisieren?'
                 )) return
                 const datumHeute = rechnung.typ === 'ausgang' && !rechnung.import_quelle &&
-                  rechnung.dokument_typ !== 'Lieferschein' &&
-                  frageRechnungsdatumAufHeute(rechnung.datum, rechnung.leistung_bis)
+                  rechnung.dokument_typ !== 'Lieferschein'
+                  ? await frageDatum(rechnung.datum, rechnung.leistung_bis)
+                  : false
+                if (datumHeute === null) return
                 finalisiereMutation.mutate(datumHeute)
               }}
               disabled={finalisiereMutation.isPending}
@@ -1966,10 +2188,45 @@ function RechnungDetail({
               </span>
             </div>
           )}
-          {rechnung.typ === 'ausgang' && rechnung.kunde_zugferd_aktiv && !rechnung.ist_entwurf && (
+          {/* Issue #596: was wann mit dem Dokument passiert ist */}
+          {rechnung.typ === 'ausgang' && !rechnung.ist_entwurf && (
+            <details className="pt-1">
+              <summary className="cursor-pointer text-slate-500 dark:text-slate-400 select-none">
+                Verlauf ({rechnung.verlauf?.length ?? 0})
+              </summary>
+              <div className="mt-2">
+                <VerlaufListe eintraege={[...(rechnung.verlauf ?? [])].reverse()} />
+              </div>
+            </details>
+          )}
+          {rechnung.typ === 'ausgang' && rechnung.kunde_zugferd_aktiv && !rechnung.ist_entwurf && !rechnung.kunde_oeffentlich && (
             <div className="flex justify-between">
               <span className="text-slate-500 dark:text-slate-400">E-Rechnung</span>
-              <span className="text-xs px-2 py-0.5 rounded border bg-violet-50 text-violet-700 border-violet-200 dark:bg-violet-950 dark:text-violet-300 dark:border-violet-800">ZUGFeRD ✓</span>
+              <span className="flex items-center gap-2">
+                <button type="button" onClick={() => _openEInvoiceAnsicht(`/rechnungen/${rechnung.id}/xrechnung/ansicht`)}
+                  title="Zeigt lesbar an, was in den E-Rechnungsdaten (XML) dieser Rechnung steht"
+                  className="text-xs text-violet-700 dark:text-violet-300 hover:underline">Daten ansehen</button>
+                <span className="text-xs px-2 py-0.5 rounded border bg-violet-50 text-violet-700 border-violet-200 dark:bg-violet-950 dark:text-violet-300 dark:border-violet-800">ZUGFeRD ✓</span>
+              </span>
+            </div>
+          )}
+          {/* Issue #530: öffentlicher Auftraggeber – Original ist die XRechnung-XML (Upload ins Portal) */}
+          {rechnung.typ === 'ausgang' && rechnung.kunde_oeffentlich && !rechnung.ist_entwurf
+            && (rechnung.dokument_typ === 'Rechnung' || rechnung.dokument_typ === 'Abschlagsrechnung') && (
+            <div className="flex justify-between items-center gap-2">
+              <span className="text-slate-500 dark:text-slate-400">E-Rechnung</span>
+              <button type="button"
+                onClick={async () => {
+                  try { await speichereXRechnung(rechnung.id, rechnung.rechnungsnummer); qc.invalidateQueries({ queryKey: ['rechnungen'] }) }
+                  catch (e) { setFehler(e instanceof Error ? e.message : 'XRechnung konnte nicht erzeugt werden') }
+                }}
+                title="XRechnung (XML) speichern – zum Hochladen ins Rechnungsportal des Auftraggebers. Die PDF ist nur eine Sichtkopie."
+                className="text-xs px-2 py-0.5 rounded border bg-violet-50 text-violet-700 border-violet-200 hover:bg-violet-100 dark:bg-violet-950 dark:text-violet-300 dark:border-violet-800 dark:hover:bg-violet-900">
+                ⬇ XRechnung (XML)
+              </button>
+              <button type="button" onClick={() => _openEInvoiceAnsicht(`/rechnungen/${rechnung.id}/xrechnung/ansicht`)}
+                title="Zeigt lesbar an, was in der XRechnung steht"
+                className="text-xs text-violet-700 dark:text-violet-300 hover:underline">Ansehen</button>
             </div>
           )}
           {rechnung.storniert && rechnung.storno_datum && (
@@ -2324,8 +2581,8 @@ function RechnungDetail({
                           </span>
                           {istKorrigierbar(z) && (
                             <button
-                              onClick={() => { setKorrigiereZahlungId(z.id); setKorrigiereDatum(z.datum); setKorrigiereBetrag(String(Math.abs(parseFloat(z.brutto_betrag)))) }}
-                              title="Zahlung korrigieren (Datum/Betrag)"
+                              onClick={() => { setKorrigiereZahlungId(z.id); setKorrigiereDatum(z.datum); setKorrigiereBetrag(String(Math.abs(parseFloat(z.brutto_betrag)))); setKorrigiereZahlungsart(z.zahlungsart) }}
+                              title="Zahlung korrigieren (Datum/Betrag/Zahlungsart)"
                               className="text-slate-400 hover:text-blue-600"
                             >
                               <span className="material-symbols-outlined text-base">edit</span>
@@ -2343,13 +2600,35 @@ function RechnungDetail({
                           <input
                             type="number"
                             step="0.01"
-                            min="0.01"
+                            min="0"
                             value={korrigiereBetrag}
                             onChange={(e) => setKorrigiereBetrag(e.target.value)}
+                            title="0 € nimmt die Zahlung zurück (Storno ohne Neubuchung)"
+                            aria-label="Betrag (0 = Zahlung zurücknehmen)"
                             className="w-24 border border-slate-300 dark:border-slate-600 rounded-lg px-2 py-1 text-sm bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100"
                           />
+                          {['Bar', 'Karte', 'Bank', 'PayPal', 'Privat'].includes(z.zahlungsart) && (
+                            <select
+                              value={korrigiereZahlungsart}
+                              onChange={(e) => setKorrigiereZahlungsart(e.target.value)}
+                              aria-label="Zahlungsart"
+                              title="Das Storno läuft mit der alten Zahlungsart, die Neubuchung mit der neuen – die Kasse wird dabei automatisch berichtigt."
+                              className="border border-slate-300 dark:border-slate-600 rounded-lg px-2 py-1 text-sm bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100"
+                            >
+                              <option value="Bar">Bar</option>
+                              <option value="Karte">Karte</option>
+                              <option value="Bank">Bank</option>
+                              <option value="PayPal">PayPal</option>
+                              {z.art === 'Ausgabe' && <option value="Privat">Privat bezahlt</option>}
+                            </select>
+                          )}
                           <button
-                            onClick={() => korrigiereZahlungMutation.mutate()}
+                            onClick={() => {
+                              // Issue #567-Folgefund: 0 € = Zahlung zurücknehmen (nur Storno)
+                              if (parseFloat(korrigiereBetrag.replace(',', '.')) === 0
+                                && !window.confirm('Zahlung zurücknehmen? RechnungsFee bucht dafür ein Storno, eine neue Zahlung wird nicht angelegt. Die Rechnung ist danach um diesen Betrag wieder offen.')) return
+                              korrigiereZahlungMutation.mutate()
+                            }}
                             disabled={korrigiereZahlungMutation.isPending}
                             className="bg-blue-600 text-white rounded-lg px-3 py-1 text-xs font-medium hover:bg-blue-700 disabled:opacity-50"
                           >
@@ -2487,16 +2766,41 @@ function RechnungDetail({
                     {rechnung.beleg.dateigroesse ? `${Math.round(rechnung.beleg.dateigroesse / 1024)} KB · ` : ''}
                     {rechnung.beleg.hochgeladen_am.slice(0, 10)}
                   </span>
+                  {istXmlDatei(rechnung.beleg.mime_type, rechnung.beleg.original_name) && (
+                    <button onClick={() => _openEInvoiceAnsicht(`/rechnungen/${rechnung.id}/beleg/ansicht`)}
+                      className="ml-2 text-xs text-blue-600 dark:text-blue-400 hover:underline">
+                      🧾 Lesbar anzeigen
+                    </button>
+                  )}
                 </div>
-                <button
-                  onClick={() => belegDeleteMutation.mutate()}
-                  disabled={belegDeleteMutation.isPending}
-                  className="shrink-0 text-xs text-red-500 dark:text-red-400 hover:text-red-700 dark:hover:text-red-300"
-                  title="Beleg entfernen"
-                >
-                  🗑
-                </button>
+                {/* Issue #575: nach dem Finalisieren ist der Beleg festgeschrieben (GoBD) */}
+                {belegFestgeschrieben ? (
+                  <span className="shrink-0 text-xs text-slate-500 dark:text-slate-400" title="Festgeschrieben – Korrekturen über ein Storno">🔒</span>
+                ) : (
+                  <button
+                    onClick={() => belegDeleteMutation.mutate()}
+                    disabled={belegDeleteMutation.isPending}
+                    className="shrink-0 text-xs text-red-500 dark:text-red-400 hover:text-red-700 dark:hover:text-red-300"
+                    title="Beleg entfernen"
+                  >
+                    🗑
+                  </button>
+                )}
               </div>
+              {belegFestgeschrieben && (
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Festgeschrieben – kann nicht mehr gelöscht oder ersetzt werden. Hochgeladen am{' '}
+                  {new Date(rechnung.beleg.hochgeladen_am).toLocaleString('de-DE', { dateStyle: 'medium', timeStyle: 'short' })}
+                  {rechnung.beleg.sha256 && (
+                    <>
+                      {' · '}
+                      <span className="font-mono" title={`SHA-256: ${rechnung.beleg.sha256}`}>
+                        Prüfsumme {rechnung.beleg.sha256.slice(0, 12)}…
+                      </span>
+                    </>
+                  )}
+                </p>
+              )}
               {rechnung.beleg.pdfa_verfuegbar && (
                 <button
                   onClick={_openBelegPdfa}
@@ -2624,10 +2928,13 @@ function EinheitZelle({ value, onChange }: { value: string; onChange: (v: string
   const istBekannt = EINHEITEN.includes(value)
   const [freitext, setFreitext] = useState(!istBekannt)
 
-  // Wenn der Wert von außen auf einen bekannten zurückgesetzt wird (z.B. Formular-Reset)
-  useEffect(() => {
+  // Wenn der Wert von außen auf einen bekannten zurückgesetzt wird (z.B. Formular-Reset) -
+  // State beim Prop-Wechsel direkt im Rendern anpassen statt per Effekt (kein Zusatz-Render)
+  const [vorherigerWert, setVorherigerWert] = useState(value)
+  if (value !== vorherigerWert) {
+    setVorherigerWert(value)
     if (EINHEITEN.includes(value)) setFreitext(false)
-  }, [value])
+  }
 
   if (freitext) {
     return (
@@ -2691,6 +2998,7 @@ type Positionszeile = {
   art_minusbestand_erlaubt?: boolean
   art_typ?: ArtikelTyp  // Artikel-Typ (artikel/dienstleistung/fremdleistung) - fuer ig.Lieferung/Reverse-Charge-Erkennung
   abschlag_rechnung_id?: number  // Issue #419: markiert eine automatisch generierte Abzugszeile
+  leistungsdatum?: string  // Issue #594: Leistungsdatum der Position (JJJJ-MM-TT)
   leistung_von_abschlag_id?: number  // Issue #419: markiert eine aus der Abschlagsrechnung übernommene Leistungsposition (nur Frontend, verhindert doppeltes Übernehmen - wird nicht ans Backend gesendet)
 }
 
@@ -2849,6 +3157,10 @@ function RechnungForm({
         kategorie_id: p.kategorie_id != null ? String(p.kategorie_id) : undefined,
         differenzbesteuerung: p.differenzbesteuerung ?? false,
         art_typ: (p.artikel_typ as ArtikelTyp | null) ?? undefined,
+        leistungsdatum: p.leistungsdatum ?? '',
+        // Issue #606: Abzugszeile einer verrechneten Abschlagsrechnung bleibt markiert - sonst
+        // speichert das Formular sie als normale Minus-Position und gibt den Abschlag wieder frei
+        abschlag_rechnung_id: p.abschlag_rechnung_id ?? undefined,
       }))
     }
     // Plain-PDF-Prefill: Brutto/Netto-Betrag und USt-Satz aus Texterkennung vorfüllen
@@ -2875,6 +3187,11 @@ function RechnungForm({
       : initialDokumentTyp) ?? 'Rechnung'
   const [lieferadresseId, setLieferadresseId] = useState<string>(
     initial?.lieferadresse_id ? String(initial.lieferadresse_id) : ''
+  )
+  // Issue #495: Rechnungsadresse (Filiale statt Stammanschrift) bei Rechnung/Abschlag – der
+  // Lieferschein trägt den Wert aus Angebot/Auftrag nur zur Rechnung weiter
+  const [empfaengerId, setEmpfaengerId] = useState<string>(
+    initial?.empfaenger_adresse_id ? String(initial.empfaenger_adresse_id) : ''
   )
 const kundeIdNum = partnerId ? parseInt(partnerId) : null
   const { data: lieferadressen = [] } = useQuery({
@@ -3051,10 +3368,10 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
   useEffect(() => {
     if (initial || typ !== 'ausgang') return
     if (partnerId && kunden) {
-      const k = kunden.find((c: any) => String(c.id) === partnerId)
-      if (k && (k as any).skonto_prozent != null) {
-        setSkontoProzent(String((k as any).skonto_prozent))
-        setSkontoTage(String((k as any).skonto_tage ?? ''))
+      const k = kunden.find((c) => String(c.id) === partnerId)
+      if (k && k.skonto_prozent != null) {
+        setSkontoProzent(String(k.skonto_prozent))
+        setSkontoTage(String(k.skonto_tage ?? ''))
         return
       }
     }
@@ -3081,12 +3398,21 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
   const [istDrittlandLeistung, setIstDrittlandLeistung] = useState(initial?.ist_drittland_leistung ?? false)
   const [istAusfuhrlieferung, setIstAusfuhrlieferung] = useState(initial?.ist_ausfuhrlieferung ?? false)
   const [sonderfallManuell, setSonderfallManuell] = useState(false)
+  // Issue #492: steuerfreie Leistung nach § 4 UStG - bei neuen Rechnungen vorbelegt, wenn in den
+  // Stammdaten ein Befreiungsgrund steht (Unternehmensdaten laden asynchron → per Effekt)
+  const [steuerfrei4, setSteuerfrei4] = useState<boolean>(initial?.steuerfrei_4 ?? false)
+  const [steuerfrei4Manuell, setSteuerfrei4Manuell] = useState(false)
+  const befreiung4 = STEUERBEFREIUNGEN_4.find((s) => s.wert === unternehmen?.steuerbefreiung_4)
+  useEffect(() => {
+    if (initial || steuerfrei4Manuell || typ !== 'ausgang' || dokumentTyp === 'Lieferschein') return
+    setSteuerfrei4(!!befreiung4)
+  }, [befreiung4, initial, steuerfrei4Manuell, typ, dokumentTyp])
   // Checkboxen nur einblenden wenn Kunde + Unternehmen überhaupt für ig. Lieferung/Reverse
   // Charge in Frage kommen (gültige USt-IdNr. beidseitig, Kunde in anderem EU-Land) - sonst
   // sehen Nutzer:innen ohne EU-Geschäft zwei Häkchen die sie nie brauchen (Issue #316-Feedback).
   // Ausnahme: ist eines der Flags bereits aktiv (z.B. Kunde nachträglich geändert), bleibt es
   // sichtbar, damit man es sieht/abwählen kann statt dass es "unsichtbar" aktiv bleibt.
-  const kunde = kunden?.find((k: any) => String(k.id) === partnerId)
+  const kunde = kunden?.find((k) => String(k.id) === partnerId)
   const kundeEuFaehig = !!(
     unternehmen?.ust_idnr?.trim() &&
     !istKleinunternehmer &&
@@ -3112,7 +3438,7 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
   // Umschalten der Kategorie (aus dem Land allein lässt sich nicht ableiten ob USt im
   // Kaufpreis steckt, z.B. Amazon/Ebay-IOSS vs. Alibaba-Direktimport) - nur ein Hinweis,
   // solange noch eine der unspezifischen Standard-Wareneinkauf-Kategorien gewählt ist.
-  const lieferant = lieferanten?.find((l: any) => String(l.id) === partnerId)
+  const lieferant = lieferanten?.find((l) => String(l.id) === partnerId)
   const lieferantLand = typ === 'eingang' ? (partnerId ? lieferant?.land : partnerLand) : undefined
   const lieferantDrittland = !!(lieferantLand && lieferantLand !== 'DE' && !istEuLand(lieferantLand))
   const positionenMitUnspezifischerKat = positionen.some((p) => {
@@ -3215,13 +3541,19 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
   // automatisch) aktiv wird, auf 0% nachziehen, damit die Live-Anzeige nicht von dem abweicht, was
   // beim Speichern ohnehin passiert (das Backend erzwingt 0% serverseitig unabhaengig davon).
   useEffect(() => {
-    if (typ !== 'ausgang' || !(istReverseCharge || istEuLieferung || istDrittlandLeistung || istAusfuhrlieferung)) return
+    if (typ !== 'ausgang' || !(istReverseCharge || istEuLieferung || istDrittlandLeistung || istAusfuhrlieferung || steuerfrei4)) return
     setPositionen((prev) => {
       const geaendert = prev.some((p) => p.ust_satz !== '0')
       if (!geaendert) return prev
       return prev.map((p) => (p.ust_satz === '0' ? p : { ...p, ust_satz: '0' }))
     })
-  }, [istReverseCharge, istEuLieferung, istDrittlandLeistung, istAusfuhrlieferung, typ])
+  }, [istReverseCharge, istEuLieferung, istDrittlandLeistung, istAusfuhrlieferung, steuerfrei4, typ])
+
+  // Issue #492: die Auslands-Sonderfälle schließen „steuerfrei nach § 4“ aus (auch wenn sie
+  // automatisch für einen EU-/Drittlandkunden gesetzt werden)
+  useEffect(() => {
+    if (istReverseCharge || istEuLieferung || istDrittlandLeistung || istAusfuhrlieferung) setSteuerfrei4(false)
+  }, [istReverseCharge, istEuLieferung, istDrittlandLeistung, istAusfuhrlieferung])
 
   // Leistungsdatum synchron mit Rechnungsdatum halten (solange nicht manuell geändert)
   useEffect(() => {
@@ -3244,6 +3576,17 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
   const alle = kategorien ?? []
   const aufwandKat = alle.filter((k) => k.kontenart === 'Aufwand')
   const anlageKat  = alle.filter((k) => k.kontenart === 'Anlage')
+  // Issue #567: Ausgangsrechnungen bekommen eine Erlös-Kategorie je Position (leer = automatisch).
+  // Bei Sonderfällen legt das Backend die Kategorie fest (ausgangs_positionskategorie_gesperrt) -
+  // dann keine Auswahl anzeigen und keine Kategorie mitschicken.
+  const erloesKat = alle.filter((k) => k.kontenart === 'Erlös' && !AUSGANG_KATEGORIEN_NICHT_WAEHLBAR.has(k.name))
+  const ausgangKatGesperrt = typ === 'ausgang' && (
+    istReverseCharge || istEuLieferung || istDrittlandLeistung || istAusfuhrlieferung || steuerfrei4
+    || positionen.some((p) => p.differenzbesteuerung || p.abschlag_rechnung_id)
+  )
+  const zeigeKatSpalte = typ === 'eingang' || !ausgangKatGesperrt
+  // Issue #594: Leistungsdatum je Position (Schalter unter Einstellungen → Rechnungsvorlagen)
+  const zeigeDatum = typ === 'ausgang' && !!unternehmen?.pdf_positionsdatum
 
   // Summenberechnung (Issue #332): das Formular rechnet nicht mehr selbst, sondern fragt beim
   // Backend dieselbe Berechnung ab die auch beim Speichern läuft (debounced) - siehe
@@ -3266,6 +3609,8 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
       rabatt_prozent: parseFloat((p.rabatt_prozent ?? '').replace(',', '.')) || undefined,
       // Issue #459: Kategorie mitschicken - bei §13b/ig. Erwerb zählt die USt nicht zum Rechnungsbetrag
       kategorie_id: p.kategorie_id ? parseInt(p.kategorie_id) : undefined,
+      // Issue #597: Abzugszeilen bleiben vom Rechnungsrabatt ausgenommen - wie beim Speichern
+      abschlag_rechnung_id: p.abschlag_rechnung_id,
     })),
     kategorie_id: kategorieId ? parseInt(kategorieId) : undefined,
     eingabemodus: eingabeModus,
@@ -3275,6 +3620,7 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
     ist_eu_lieferung: typ === 'ausgang' ? istEuLieferung : undefined,
     ist_drittland_leistung: typ === 'ausgang' ? istDrittlandLeistung : undefined,
     ist_ausfuhrlieferung: typ === 'ausgang' ? istAusfuhrlieferung : undefined,
+    steuerfrei_4: typ === 'ausgang' ? steuerfrei4 : undefined,
   } : null
   const { vorschau } = useRechnungVorschau(vorschauRequest)
 
@@ -3351,7 +3697,9 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
       // Kategoriewechsel schlägt den hinterlegten USt-Satz der Kategorie vor (z. B. 0 % bei
       // "Wareneinkauf Drittland (ohne USt)") - sonst bleibt der zuvor gewählte Satz stehen,
       // auch wenn er zur neuen Kategorie nicht mehr passt.
-      if (field === 'kategorie_id' && !sperreUstAufNull) {
+      // Nur Eingang: bei Ausgangsrechnungen bestimmt die Leistung den Satz, nicht die
+      // Erlös-Kategorie (Issue #567).
+      if (field === 'kategorie_id' && typ === 'eingang' && !sperreUstAufNull) {
         const kat = (kategorien ?? []).find((k) => String(k.id) === value)
         if (kat) next.ust_satz = String(kat.ust_satz_standard)
       }
@@ -3382,10 +3730,17 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
 
   function addPosition() {
     const letztePos = positionen[positionen.length - 1]
-    const defaultUst = typ === 'ausgang'
+    // Steuerfälle ohne USt-Ausweis: neue Zeile gleich mit 0 % anzeigen – gespeichert wurde
+    // ohnehin 0 % (Payload), nur das Formular zeigte bisher den Standardsatz.
+    const steuerfallOhneUst = istReverseCharge || istEuLieferung || istDrittlandLeistung || istAusfuhrlieferung || steuerfrei4
+    const defaultUst = steuerfallOhneUst
+      ? '0'
+      : typ === 'ausgang'
       ? defaultUstGlobal
       : String((kategorien ?? []).find((k) => String(k.id) === (letztePos?.kategorie_id ?? ''))?.ust_satz_standard ?? defaultUstGlobal)
-    setPositionen((prev) => [...prev, { ...leerPosition(defaultUst), kategorie_id: letztePos?.kategorie_id }])
+    // Ausgang (Issue #567): neue Zeile startet mit „automatisch“ statt die Kategorie der
+    // Vorzeile still zu übernehmen.
+    setPositionen((prev) => [...prev, { ...leerPosition(defaultUst), kategorie_id: typ === 'ausgang' ? undefined : letztePos?.kategorie_id }])
   }
 
   function removePosition(i: number) {
@@ -3396,7 +3751,7 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
   function fillPositionFromArtikel(i: number, a: ArtikelSuche) {
     // §25a: kein USt-Ausweis, VK brutto = VK netto
     const istDiff = a.differenzbesteuerung
-    const ust_satz = (sperreUstAufNull || istDiff || istReverseCharge || istEuLieferung || istDrittlandLeistung || istAusfuhrlieferung) ? '0' : String(parseInt(a.steuersatz))
+    const ust_satz = (sperreUstAufNull || istDiff || istReverseCharge || istEuLieferung || istDrittlandLeistung || istAusfuhrlieferung || steuerfrei4) ? '0' : String(parseInt(a.steuersatz))
     const preis = istDiff ? a.vk_brutto : (eingabeModus === 'netto' ? a.vk_netto : a.vk_brutto)
     setPositionen((prev) => prev.map((p, idx) =>
       idx === i
@@ -3434,7 +3789,7 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
       partner_ort: !partnerId && partnerOrt ? partnerOrt : undefined,
       partner_land: !partnerId && partnerLand && partnerLand !== 'DE' ? partnerLand : undefined,
       kategorie_id: kategorieId ? parseInt(kategorieId) : undefined,
-      notizen: notizen || undefined,
+      notizen: notizen || null,  // Issue #522: null, damit eine entfernte Notiz beim Backend ankommt
       // Issue #368: null statt undefined - nur so kann ein bewusst geleertes Feld beim
       // Bearbeiten eines Entwurfs tatsächlich als "explizit geleert" beim Backend ankommen
       // (model_fields_set), ein weggelassenes Feld (undefined) bleibt sonst unangetastet.
@@ -3448,12 +3803,17 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
       skonto_prozent: dokumentTyp === 'Lieferschein' ? undefined : (skontoProzent ? parseFloat(skontoProzent) : undefined),
       skonto_tage: dokumentTyp === 'Lieferschein' ? undefined : (skontoTage ? parseInt(skontoTage) : undefined),
       dokument_typ: dokumentTyp !== 'Rechnung' ? dokumentTyp : undefined,
-      lieferadresse_id: dokumentTyp === 'Lieferschein' && lieferadresseId ? parseInt(lieferadresseId) : undefined,
+      // null statt undefined: „keine Lieferadresse“ muss beim Bearbeiten eines Entwurfs ankommen (Issue #495)
+      lieferadresse_id: typ === 'ausgang' ? (kundeIdNum && lieferadresseId ? parseInt(lieferadresseId) : null) : undefined,
+      empfaenger_adresse_id: typ === 'ausgang' && dokumentTyp !== 'Lieferschein'
+        ? (kundeIdNum && empfaengerId ? parseInt(empfaengerId) : null)
+        : undefined,
       dokumentenpaket_id: typ === 'ausgang' && dokumentTyp !== 'Lieferschein' ? (paketId ? parseInt(paketId) : null) : undefined,
       ist_reverse_charge: typ === 'ausgang' ? istReverseCharge : undefined,
       ist_eu_lieferung: typ === 'ausgang' ? istEuLieferung : undefined,
       ist_drittland_leistung: typ === 'ausgang' ? istDrittlandLeistung : undefined,
       ist_ausfuhrlieferung: typ === 'ausgang' ? istAusfuhrlieferung : undefined,
+      steuerfrei_4: typ === 'ausgang' ? steuerfrei4 : undefined,
       eingabemodus: eingabeModus,
       // XML-Import: Gesamtbeträge direkt aus der Rechnung übernehmen – aber nur wenn die
       // Positionen noch mit dem OCR/XML-Wert übereinstimmen (overridePasst, oben aus der
@@ -3472,7 +3832,7 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
       // oben (Issue #332: keine zweite, abweichende Umrechnung mehr im Frontend).
       positionen: positionen.map((p) => {
         const istDiff = p.differenzbesteuerung ?? false
-        const ust_satz = (sperreUstAufNull || istDiff || istReverseCharge || istEuLieferung || istDrittlandLeistung || istAusfuhrlieferung) ? '0' : (p.ust_satz || '0')
+        const ust_satz = (sperreUstAufNull || istDiff || istReverseCharge || istEuLieferung || istDrittlandLeistung || istAusfuhrlieferung || steuerfrei4) ? '0' : (p.ust_satz || '0')
         const rabatt = parseFloat((p.rabatt_prozent ?? '').replace(',', '.')) || 0
         return {
           beschreibung: p.beschreibung,
@@ -3481,10 +3841,11 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
           netto: (parseFloat(p.netto.replace(',', '.')) || 0).toFixed(4),
           ust_satz,
           artikel_id: p.artikel_id,
-          kategorie_id: p.kategorie_id ? parseInt(p.kategorie_id) : undefined,
+          kategorie_id: p.kategorie_id && !ausgangKatGesperrt ? parseInt(p.kategorie_id) : undefined,
           differenzbesteuerung: istDiff,
           rabatt_prozent: rabatt > 0 ? rabatt : undefined,
           abschlag_rechnung_id: p.abschlag_rechnung_id,
+          leistungsdatum: p.leistungsdatum || undefined,
         } as RechnungspositionCreate
       }),
       rabatt_prozent: rechnungRabattNum > 0 && rechnungRabattModus === 'prozent' ? rechnungRabattNum : undefined,
@@ -3492,10 +3853,11 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
     }
   }
 
+  const [frageDatum, datumDialog] = useRechnungsdatumFrage()
   const partnerFehlt = !partnerId && !partnerFreitext.trim()
   const positionenFehlen = positionen.every((p) => !p.beschreibung.trim())
 
-  function handleSubmit(e: React.FormEvent, istEntwurf: boolean) {
+  async function handleSubmit(e: React.FormEvent, istEntwurf: boolean) {
     e.preventDefault()
     if (partnerFehlt || positionenFehlen) {
       setZeigeValidierung(true)
@@ -3517,9 +3879,12 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
     }
     const daten = buildData(istEntwurf)
     // Issue #485: älteres Rechnungsdatum beim Finalisieren auf heute setzen (nur auf Nachfrage)
-    if (!istEntwurf && typ === 'ausgang' && !externErstellt && !initial?.import_quelle &&
-        dokumentTyp !== 'Lieferschein' &&
-        frageRechnungsdatumAufHeute(datum, leistungZeitraum ? leistungBis : null)) {
+    const datumHeute = !istEntwurf && typ === 'ausgang' && !externErstellt && !initial?.import_quelle &&
+      dokumentTyp !== 'Lieferschein'
+      ? await frageDatum(datum, leistungZeitraum ? leistungBis : null)
+      : false
+    if (datumHeute === null) return
+    if (datumHeute) {
       const heute = heuteIso()
       if (daten.faellig_am) daten.faellig_am = verschiebeIso(daten.faellig_am, datum, heute)
       daten.datum = heute
@@ -3529,6 +3894,7 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
 
   return (
     <form onSubmit={(e) => e.preventDefault()} className="space-y-5">
+      {datumDialog}
       {/* Import-Warnungen */}
       {prefillFromAnalyse && prefillFromAnalyse.warnungen.some(w => w === 'TESSERACT_FEHLT') && (
         <OcrInstallHinweis />
@@ -3554,7 +3920,7 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
             value={rechnungsnummer}
             onChange={(e) => setRechnungsnummer(e.target.value)}
             className="w-full border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 dark:bg-slate-700 dark:text-slate-100 dark:placeholder-slate-400"
-            placeholder="wird automatisch vergeben"
+            placeholder="wird beim Finalisieren automatisch vergeben"
           />
         </div>
         <div>
@@ -3720,7 +4086,7 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
         <div className="flex gap-1">
           <div className={`flex-1 ${pfRing('lieferant_name')} ${fehlerRing(partnerFehlt)}`}>
             <StammdatenCombobox
-              items={partnerListe.map((p: any) => ({
+              items={partnerListe.map((p) => ({
                 id: p.id as number,
                 label: p.firmenname ?? [p.vorname, p.nachname].filter(Boolean).join(' '),
               }))}
@@ -3945,6 +4311,29 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
         </div>
       )}
 
+      {/* Issue #492: steuerfreie Leistung nach § 4 UStG - nur mit Befreiungsgrund in den Stammdaten
+          (oder wenn das Kennzeichen an dieser Rechnung schon gesetzt ist) */}
+      {typ === 'ausgang' && dokumentTyp !== 'Lieferschein' && (!!befreiung4 || steuerfrei4) && (
+        <label className="flex items-start gap-2 text-sm cursor-pointer">
+          <input
+            type="checkbox"
+            checked={steuerfrei4}
+            onChange={(e) => {
+              setSteuerfrei4(e.target.checked)
+              setSteuerfrei4Manuell(true)
+              if (e.target.checked) {
+                setIstReverseCharge(false); setIstEuLieferung(false); setIstDrittlandLeistung(false); setIstAusfuhrlieferung(false)
+              }
+            }}
+            className="mt-0.5 rounded border-slate-300 dark:border-slate-600"
+          />
+          <span className="text-slate-600 dark:text-slate-300">
+            Steuerfreie Leistung nach {befreiung4?.paragraph ?? '§ 4 UStG'}
+            <InfoTooltip text="Die Rechnung wird ohne Umsatzsteuer gestellt und trägt den Pflichthinweis auf die Steuerbefreiung. Steuerpflichtige Leistungen – z. B. ein Gutachten – bitte auf einer eigenen Rechnung ohne diesen Haken abrechnen." side="bottom" />
+          </span>
+        </label>
+      )}
+
       {/* Einmalkunde/Freitext-Lieferant-Adresse – nur wenn kein Stammdatensatz gewählt (Freitext-Modus) */}
       {!partnerId && partnerFreitext.trim() && (
         <div className="rounded-lg border border-dashed border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-800/50 p-3 space-y-2">
@@ -3999,22 +4388,31 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
         </div>
       )}
 
-      {/* Lieferadresse – nur bei Lieferschein mit ausgewähltem Kunden */}
-      {dokumentTyp === 'Lieferschein' && kundeIdNum && lieferadressen.length > 0 && (
-        <div>
-          <label className="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-1">Lieferadresse</label>
-          <select
-            value={lieferadresseId}
-            onChange={e => setLieferadresseId(e.target.value)}
+      {/* Issue #495: Adressrollen – Lieferschein: Lieferadresse im Adressfeld;
+          Rechnung/Abschlag: Rechnungsadresse im Adressfeld + Lieferadresse als eigene Zeile */}
+      {typ === 'ausgang' && dokumentTyp === 'Lieferschein' && (
+        <LieferadresseAuswahl
+          kundeId={kundeIdNum}
+          value={lieferadresseId}
+          onChange={setLieferadresseId}
+          leerText="Kunde (Stammanschrift)"
+          className="w-full border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 dark:bg-slate-700 dark:text-slate-100"
+        />
+      )}
+      {typ === 'ausgang' && dokumentTyp !== 'Lieferschein' && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <RechnungsadresseAuswahl
+            kundeId={kundeIdNum}
+            value={empfaengerId}
+            onChange={setEmpfaengerId}
             className="w-full border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 dark:bg-slate-700 dark:text-slate-100"
-          >
-            <option value="">Rechnungsadresse (Standard)</option>
-            {lieferadressen.map(la => (
-              <option key={la.id} value={String(la.id)}>
-                {la.bezeichnung || 'Lieferadresse'}{la.ist_standard ? ' ★' : ''} – {[la.strasse, la.hausnummer, la.plz, la.ort].filter(Boolean).join(' ')}
-              </option>
-            ))}
-          </select>
+          />
+          <LieferadresseAuswahl
+            kundeId={kundeIdNum}
+            value={lieferadresseId}
+            onChange={setLieferadresseId}
+            className="w-full border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 dark:bg-slate-700 dark:text-slate-100"
+          />
         </div>
       )}
 
@@ -4249,6 +4647,7 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
           <table className="w-full text-xs">
             <thead className="bg-slate-50 dark:bg-slate-900">
               <tr>
+                {zeigeDatum && <th className="px-3 py-2 text-left text-slate-500 dark:text-slate-400 font-medium w-32">Datum</th>}
                 <th className="px-3 py-2 text-left text-slate-500 dark:text-slate-400 font-medium">Beschreibung</th>
                 <th className="px-3 py-2 text-right text-slate-500 dark:text-slate-400 font-medium w-16">Menge</th>
                 <th className="px-3 py-2 text-left text-slate-500 dark:text-slate-400 font-medium w-20">Einheit</th>
@@ -4258,8 +4657,10 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
                   </th>
                   <th className="px-3 py-2 text-right text-slate-500 dark:text-slate-400 font-medium w-16">Rabatt %</th>
                   <th className="px-3 py-2 text-right text-slate-500 dark:text-slate-400 font-medium w-16">USt %</th>
-                  {typ === 'eingang' && (
-                    <th className="px-3 py-2 text-left text-slate-500 dark:text-slate-400 font-medium w-28">Konto</th>
+                  {zeigeKatSpalte && (
+                    <th className="px-3 py-2 text-left text-slate-500 dark:text-slate-400 font-medium w-28">
+                      {typ === 'eingang' ? 'Konto' : 'Kategorie'}
+                    </th>
                   )}
                 </>}
                 <th className="px-3 py-2 w-8"></th>
@@ -4274,6 +4675,7 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
                   // als "–" ausgeblendet, der tatsächliche Abzugsbetrag (bereits das fertige
                   // Vorzeichen-Ergebnis aus Netto × Menge) steht stattdessen klar in einer Zahl.
                   <tr key={i} className="border-t border-slate-100 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 text-slate-500 dark:text-slate-400">
+                    {zeigeDatum && <td className="px-3 py-1.5"></td>}
                     <td className="px-3 py-1.5 italic whitespace-pre-wrap">{pos.beschreibung}</td>
                     <td className="px-3 py-1.5 text-right">–</td>
                     <td className="px-3 py-1.5">–</td>
@@ -4283,7 +4685,7 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
                       </td>
                       <td className="px-3 py-1.5"></td>
                       <td className="px-3 py-1.5 text-right">{pos.ust_satz} %</td>
-                      {typ === 'eingang' && <td className="px-3 py-1.5"></td>}
+                      {zeigeKatSpalte && <td className="px-3 py-1.5"></td>}
                     </>}
                     <td className="px-2 py-1.5 text-center">
                       <button
@@ -4298,6 +4700,13 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
                   </tr>
                 ) : (
                 <tr key={i} className="border-t border-slate-100 dark:border-slate-700">
+                  {zeigeDatum && (
+                    <td className="px-2 py-1.5">
+                      <input type="date" value={pos.leistungsdatum ?? ''} aria-label="Leistungsdatum"
+                        onChange={(e) => updatePosition(i, 'leistungsdatum', e.target.value)}
+                        className="w-full border-0 outline-none bg-transparent text-slate-700 dark:text-slate-200 text-xs" />
+                    </td>
+                  )}
                   <td className={`px-2 py-1.5 ${fehlerRing(positionenFehlen && !pos.beschreibung.trim())}`}>
                     <ArtikelAutocomplete
                       value={pos.beschreibung}
@@ -4385,6 +4794,22 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
                         </select>
                       </td>
                     )}
+                    {typ === 'ausgang' && zeigeKatSpalte && (
+                      <td className="px-2 py-1.5">
+                        <select
+                          value={pos.kategorie_id ?? ''}
+                          onChange={(e) => updatePosition(i, 'kategorie_id', e.target.value)}
+                          aria-label={`Kategorie Position ${i + 1}`}
+                          title="Erlös-Kategorie für die Buchung der Zahlung – leer = automatisch (Betriebseinnahmen)"
+                          className="w-full border-0 outline-none bg-transparent text-slate-700 dark:text-slate-200 text-xs"
+                        >
+                          <option value="">— automatisch —</option>
+                          {erloesKat.map((k) => (
+                            <option key={k.id} value={String(k.id)}>{katLabel(k, katModus)}</option>
+                          ))}
+                        </select>
+                      </td>
+                    )}
                   </>}
                   <td className="px-2 py-1.5 text-center">
                     {positionen.length > 1 && (
@@ -4406,20 +4831,20 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
               {!sperreUstAufNull && (
                 <>
                   <tr>
-                    <td colSpan={typ === 'eingang' ? 6 : 5} className="px-3 py-2 text-right text-slate-500 dark:text-slate-400 text-xs" title="ohne MwSt">
+                    <td colSpan={(zeigeKatSpalte ? 6 : 5) + (zeigeDatum ? 1 : 0)} className="px-3 py-2 text-right text-slate-500 dark:text-slate-400 text-xs" title="ohne MwSt">
                       Netto{eingabeModus === 'brutto' && <span className="text-slate-400 dark:text-slate-500"> (berechnet)</span>}
                     </td>
                     <td colSpan={2} className="px-3 py-2 text-right font-medium text-slate-700 dark:text-slate-200">{formatEuro(anzeigeSummen.netto)}</td>
                   </tr>
                   <tr>
-                    <td colSpan={typ === 'eingang' ? 6 : 5} className="px-3 py-2 text-right text-slate-500 dark:text-slate-400 text-xs">USt</td>
+                    <td colSpan={(zeigeKatSpalte ? 6 : 5) + (zeigeDatum ? 1 : 0)} className="px-3 py-2 text-right text-slate-500 dark:text-slate-400 text-xs">USt</td>
                     <td colSpan={2} className="px-3 py-2 text-right text-slate-600 dark:text-slate-300">{formatEuro(anzeigeSummen.ust)}</td>
                   </tr>
                 </>
               )}
               {rechnungRabattNum > 0 && (
                 <tr>
-                  <td colSpan={typ === 'eingang' ? 6 : 5} className="px-3 py-2 text-right text-slate-500 dark:text-slate-400 text-xs">
+                  <td colSpan={(zeigeKatSpalte ? 6 : 5) + (zeigeDatum ? 1 : 0)} className="px-3 py-2 text-right text-slate-500 dark:text-slate-400 text-xs">
                     Zwischensumme Brutto
                   </td>
                   <td colSpan={2} className="px-3 py-2 text-right text-slate-600 dark:text-slate-300">{formatEuro(summen.brutto)}</td>
@@ -4427,7 +4852,7 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
               )}
               {rechnungRabattNum > 0 && (
                 <tr>
-                  <td colSpan={typ === 'eingang' ? 6 : 5} className="px-3 py-2 text-right text-slate-400 dark:text-slate-500 text-xs">
+                  <td colSpan={(zeigeKatSpalte ? 6 : 5) + (zeigeDatum ? 1 : 0)} className="px-3 py-2 text-right text-slate-400 dark:text-slate-500 text-xs">
                     {rechnungRabattModus === 'betrag' ? 'Abzug' : `Rabatt ${rechnungRabattNum} %`}
                   </td>
                   <td colSpan={2} className="px-3 py-2 text-right text-slate-400 dark:text-slate-500 text-xs">
@@ -4438,7 +4863,7 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
                 </tr>
               )}
               <tr>
-                <td colSpan={typ === 'eingang' ? 6 : 5} className="px-3 py-2 text-right font-semibold text-slate-700 dark:text-slate-200" title="mit MwSt">
+                <td colSpan={(zeigeKatSpalte ? 6 : 5) + (zeigeDatum ? 1 : 0)} className="px-3 py-2 text-right font-semibold text-slate-700 dark:text-slate-200" title="mit MwSt">
                   Brutto{eingabeModus === 'netto' && <span className="text-slate-400 dark:text-slate-500 font-normal"> (berechnet)</span>}
                 </td>
                 <td colSpan={2} className="px-3 py-2 text-right font-bold text-slate-800 dark:text-slate-100">{formatEuro(anzeigeSummen.brutto)}</td>
@@ -4447,6 +4872,11 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
             )}
           </table>
         </div>
+        )}
+        {ausgangKatGesperrt && dokumentTyp !== 'Lieferschein' && (
+          <p className="text-xs text-slate-400 dark:text-slate-500 mt-1">
+            Die Erlös-Kategorie legt RechnungsFee bei diesem Steuerfall automatisch fest.
+          </p>
         )}
         {zeigeValidierung && positionenFehlen && (
           <p className="text-xs text-red-600 dark:text-red-400 mt-1">
@@ -4480,7 +4910,7 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
           onSaveArtikel={(neu) => {
             setShowNeuArtikel(false)
             const istDiff = neu.differenzbesteuerung
-            const ust_satz = (sperreUstAufNull || istDiff || istReverseCharge || istEuLieferung || istDrittlandLeistung || istAusfuhrlieferung) ? '0' : String(parseInt(neu.steuersatz))
+            const ust_satz = (sperreUstAufNull || istDiff || istReverseCharge || istEuLieferung || istDrittlandLeistung || istAusfuhrlieferung || steuerfrei4) ? '0' : String(parseInt(neu.steuersatz))
             const preis = istDiff ? neu.vk_brutto : (eingabeModus === 'netto' ? neu.vk_netto : neu.vk_brutto)
             setPositionen(prev => {
               const letzteIdx = prev.length - 1
@@ -4499,16 +4929,15 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
       {typ === 'ausgang' && (
         <div>
           <label className="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-1">Einleitungstext</label>
-          <textarea
+          <MarkdownTextfeld
             value={einleitungstext}
-            onChange={(e) => setEinleitungstext(e.target.value)}
+            onChange={setEinleitungstext}
+            vorschau
+            aria-label="Einleitungstext"
             rows={3}
             className="w-full border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 resize-y dark:bg-slate-700 dark:text-slate-100 dark:placeholder-slate-400"
             placeholder="Erscheint vor der Positionstabelle. Leer = Standard aus den Einstellungen für diesen Dokumenttyp."
           />
-          <p className="text-xs text-slate-400 dark:text-slate-500 mt-1">
-            Markdown: <code className="bg-slate-100 dark:bg-slate-800 px-1 rounded text-slate-600 dark:text-slate-300">**fett**</code> <code className="bg-slate-100 dark:bg-slate-800 px-1 rounded text-slate-600 dark:text-slate-300">*kursiv*</code> · Zeilenumbruch mit Enter
-          </p>
         </div>
       )}
 
@@ -4534,16 +4963,15 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
       {typ === 'ausgang' && (
         <div>
           <label className="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-1">Schlusstext</label>
-          <textarea
+          <MarkdownTextfeld
             value={schlusstext}
-            onChange={(e) => setSchlusstext(e.target.value)}
+            onChange={setSchlusstext}
+            vorschau
+            aria-label="Schlusstext"
             rows={3}
             className="w-full border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 resize-y dark:bg-slate-700 dark:text-slate-100 dark:placeholder-slate-400"
             placeholder="Erscheint nach den Positionen/Summen. Leer = Standard aus den Einstellungen für diesen Dokumenttyp."
           />
-          <p className="text-xs text-slate-400 dark:text-slate-500 mt-1">
-            Markdown: <code className="bg-slate-100 dark:bg-slate-800 px-1 rounded text-slate-600 dark:text-slate-300">**fett**</code> <code className="bg-slate-100 dark:bg-slate-800 px-1 rounded text-slate-600 dark:text-slate-300">*kursiv*</code> · Zeilenumbruch mit Enter
-          </p>
         </div>
       )}
 
@@ -4627,7 +5055,7 @@ const kundeIdNum = partnerId ? parseInt(partnerId) : null
             <span className="block text-xs text-slate-500 dark:text-slate-400 mt-0.5">
               Für Rechnungen, die außerhalb von RechnungsFee geschrieben und verschickt wurden – z. B. beim Umstieg
               mit Originalnummer und -datum. Maßgeblich bleibt das Original: RechnungsFee erzeugt dafür kein eigenes
-              PDF, versendet und mahnt sie nicht. Zahlungen, Umsatzsteuer und offene Posten laufen normal.
+              PDF und versendet sie nicht. Zahlungen, Umsatzsteuer, offene Posten und Mahnungen laufen normal.
               Original und ggf. Berichtigung kannst du danach als Beleg anhängen.
             </span>
           </span>
@@ -4738,6 +5166,14 @@ function PostfachDialog({
     await openUrl(`${base}${postfachDateiPfad(e.id)}`)
   }
 
+  // Issue #598: XRechnung-Anhang lesbar statt als Rohtext
+  async function lesbarAnsehen(e: PostfachEintrag) {
+    const base = import.meta.env.DEV
+      ? `${window.location.protocol}//${window.location.host}/api`
+      : await getApiBase()
+    await openUrl(`${base}/postfach/eingang/${e.id}/ansicht`)
+  }
+
   async function uebernehmen(e: PostfachEintrag) {
     setLadeId(e.id)
     try { onUebernehmen(e) } finally { setLadeId(null) }
@@ -4805,8 +5241,12 @@ function PostfachDialog({
                       </>
                     ) : (
                       <>
+                        {istXmlDatei(e.mime_type, e.original_name) && (
+                          <button onClick={() => lesbarAnsehen(e)} title="E-Rechnung lesbar anzeigen"
+                            className="px-2.5 py-1 text-xs border border-slate-300 dark:border-slate-600 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700">Lesbar</button>
+                        )}
                         <button onClick={() => ansehen(e)}
-                          className="px-2.5 py-1 text-xs border border-slate-300 dark:border-slate-600 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700">Ansehen</button>
+                          className="px-2.5 py-1 text-xs border border-slate-300 dark:border-slate-600 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700">{istXmlDatei(e.mime_type, e.original_name) ? 'XML' : 'Ansehen'}</button>
                         <button onClick={() => setVerwerfenId(e.id)}
                           className="px-2.5 py-1 text-xs border border-slate-300 dark:border-slate-600 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700">Verwerfen</button>
                         <button onClick={() => uebernehmen(e)} disabled={ladeId === e.id}
@@ -4855,7 +5295,6 @@ function ImportDialog({
 
   useEffect(() => {
     if (startDatei) handleDatei(startDatei)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [startDatei])
 
   async function handleDatei(original: File) {
@@ -4867,8 +5306,8 @@ function ImportDialog({
       const res = await analysiereRechnung(f)
       setErgebnis(res)
       setSchritt('ergebnis')
-    } catch (e: any) {
-      setLadeFehler(e.message)
+    } catch (e) {
+      setLadeFehler(e instanceof Error ? e.message : String(e))
     } finally {
       setLaedt(false)
     }
@@ -4880,7 +5319,9 @@ function ImportDialog({
     if (f) handleDatei(f)
   }
 
-  // Tauri auf Windows: HTML5-Drop feuert nicht – stattdessen tauri://drag-drop hören
+  // Desktop-App: Tauri fängt Drops nativ ab (unter Windows kommt kein HTML5-Drop an) und liefert
+  // nur Pfade. Tauri liest die Datei, danach derselbe Weg wie bei einer ausgewählten Datei
+  // (Security-Audit F5: das Backend nimmt keine Pfade an).
   useEffect(() => {
     if (!isTauri() || schritt !== 'upload') return
     let unlisten: (() => void) | undefined
@@ -4889,27 +5330,11 @@ function ImportDialog({
       const paths = Array.isArray(payload) ? payload : (payload?.paths ?? [])
       const erlaubte = paths.filter((p: string) => /\.(pdf|xml)$/i.test(p))
       if (erlaubte.length === 0) return
-      const pfad = erlaubte[0]
-      const name = pfad.replace(/\\/g, '/').split('/').pop() ?? 'rechnung'
-      setLaedt(true)
       setLadeFehler(null)
       try {
-        const res = await analysiereRechnungPfad(pfad)
-        // Datei für Beleganhang: temp-Datei vom Backend holen - für PDF UND XML (Issue #384:
-        // reine XML-Rechnungen hatten hier bisher nie eine temp_url, "datei" blieb null und
-        // "Rechnung erstellen" tat wirkungslos nichts).
-        if (res.temp_url) {
-          const base = await getApiBase()
-          const blob = await fetch(`${base}${res.temp_url}`).then(r => r.blob())
-          const mime = pfad.toLowerCase().endsWith('.xml') ? 'application/xml' : 'application/pdf'
-          setDatei(new File([blob], name, { type: mime }))
-        }
-        setErgebnis(res)
-        setSchritt('ergebnis')
+        await handleDatei(await leseGedroppteDatei(erlaubte[0]))
       } catch (e: unknown) {
         setLadeFehler((e as Error).message)
-      } finally {
-        setLaedt(false)
       }
     }).then((fn) => { unlisten = fn })
     return () => { unlisten?.() }
@@ -4922,6 +5347,15 @@ function ImportDialog({
       ? `${window.location.protocol}//${window.location.host}/api`
       : await getApiBase()
     await openUrl(`${base}${ergebnis.temp_url}`)
+  }
+
+  // Issue #598: strukturierte E-Rechnung lesbar anzeigen
+  async function handleLesbarOeffnen() {
+    if (!ergebnis?.temp_url) return
+    const base = import.meta.env.DEV
+      ? `${window.location.protocol}//${window.location.host}/api`
+      : await getApiBase()
+    await openUrl(`${base}${ergebnis.temp_url}/ansicht`)
   }
 
   const formatLabel: Record<string, string> = {
@@ -4988,10 +5422,16 @@ function ImportDialog({
                 <span className="text-sm text-slate-500 dark:text-slate-400">
                   {ergebnis.format === 'zugferd' || ergebnis.format === 'xrechnung'
                     ? 'Strukturierte Daten erkannt'
-                    : felder && Object.keys(felder).some(k => k !== 'konfidenz' && (felder as any)[k])
+                    : felder && Object.keys(felder).some(k => k !== 'konfidenz' && felder[k as keyof typeof felder])
                       ? 'Felder aus PDF-Text extrahiert – bitte prüfen'
                       : 'Keine Daten erkannt – bitte manuell ausfüllen'}
                 </span>
+                {(ergebnis.format === 'zugferd' || ergebnis.format === 'xrechnung') && ergebnis.temp_url && (
+                  <button type="button" onClick={handleLesbarOeffnen}
+                    className="ml-auto text-xs text-blue-600 dark:text-blue-400 hover:underline">
+                    🧾 Lesbar anzeigen
+                  </button>
+                )}
               </div>
 
               {/* Warnungen */}
@@ -5007,7 +5447,7 @@ function ImportDialog({
               )}
 
               {/* Erkannte Felder */}
-              {felder && Object.keys(felder).some(k => k !== 'konfidenz' && (felder as any)[k]) && (
+              {felder && Object.keys(felder).some(k => k !== 'konfidenz' && felder[k as keyof typeof felder]) && (
                 <div className="bg-slate-50 dark:bg-slate-900 rounded-xl p-4 space-y-2 text-sm">
                   {felder.lieferant_name && (
                     <div className="space-y-1">
@@ -5105,6 +5545,7 @@ export function RechnungenPage({ modus = 'rechnungen' }: { modus?: 'rechnungen' 
   const { einstellungen } = useAnsicht()
   const manuell = einstellungen.splitter === 'manuell'
   const [splitterBreite, startSplitterDrag] = useSplitterBreite('rechnungen', 33)
+  const detailBreite = useDetailBreite('rechnungen')
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
   const [typ, setTyp] = useState<'eingang' | 'ausgang'>('ausgang')
@@ -5161,6 +5602,8 @@ export function RechnungenPage({ modus = 'rechnungen' }: { modus?: 'rechnungen' 
     const typParam = searchParams.get('typ')
     if (typParam === 'eingang' || typParam === 'ausgang') {
       setTyp(typParam)
+      // ?postfach=1: Rechnungspostfach direkt öffnen (Dashboard, Issue #592)
+      if (typParam === 'eingang' && searchParams.get('postfach') === '1') setZeigPostfach(true)
       // ?vorlage=ID: Eingangsrechnung aus Buchungsvorlage vorausfüllen (Warte-auf-Beleg)
       const vorlageParam = searchParams.get('vorlage')
       if (typParam === 'eingang' && vorlageParam) {
@@ -5230,6 +5673,8 @@ export function RechnungenPage({ modus = 'rechnungen' }: { modus?: 'rechnungen' 
   const [vorKundeId, setVorKundeId] = useState<string | undefined>()
   const [fehler, setFehler] = useState<string | null>(null)
   const [sortFaellig, setSortFaellig] = useState<'asc' | 'desc' | null>(null)
+  // Issue #596: nur Dokumente, die noch nicht gedruckt oder versendet wurden
+  const [nurUnversendet, setNurUnversendet] = useState(false)
   const listContainerRef = useRef<HTMLDivElement>(null)
   const [zeigImport, setZeigImport] = useState(false)
   const [importPrefill, setImportPrefill] = useState<AnalyseErgebnis | null>(null)
@@ -5322,7 +5767,7 @@ export function RechnungenPage({ modus = 'rechnungen' }: { modus?: 'rechnungen' 
     mutationFn: createRechnung,
     onSuccess: async (r) => {
       if (importDatei) {
-        try { await uploadBeleg(r.id, importDatei) } catch {}
+        try { await uploadBeleg(r.id, importDatei) } catch { /* Rechnung ist gespeichert, Beleg lässt sich nachträglich anhängen */ }
         setImportDatei(null)
       }
       if (importPostfachId) {
@@ -5342,7 +5787,7 @@ export function RechnungenPage({ modus = 'rechnungen' }: { modus?: 'rechnungen' 
         }
       }
       if (activeVorlageId) {
-        try { await erledigtVorlage(activeVorlageId) } catch {}
+        try { await erledigtVorlage(activeVorlageId) } catch { /* Vorlage bleibt fällig, die Rechnung ist trotzdem gespeichert */ }
         setActiveVorlageId(null)
         qc.invalidateQueries({ queryKey: ['buchungsvorlagen'] })
       }
@@ -5355,7 +5800,7 @@ export function RechnungenPage({ modus = 'rechnungen' }: { modus?: 'rechnungen' 
   })
 
   const updateMutation = useMutation({
-    mutationFn: ({ id, data }: { id: number; data: any }) => updateRechnung(id, data),
+    mutationFn: ({ id, data }: { id: number; data: RechnungUpdate }) => updateRechnung(id, data),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['rechnungen'] })
       setFormModus(null)
@@ -5429,6 +5874,9 @@ export function RechnungenPage({ modus = 'rechnungen' }: { modus?: 'rechnungen' 
     let result = lsFilterRechnungId != null && lieferscheinModus
       ? liste.filter(r => r.lieferschein_zu_rechnung_id === lsFilterRechnungId)
       : liste
+    if (nurUnversendet) {
+      result = result.filter(r => r.typ === 'ausgang' && !r.ist_entwurf && !r.storniert && !r.letzter_versand)
+    }
     if (lieferscheinModus && lsAbrechnungFilter) {
       result = result.filter(r => {
         if (lsAbrechnungFilter === 'offen') return !r.lieferschein_zu_rechnung_id
@@ -5675,6 +6123,18 @@ export function RechnungenPage({ modus = 'rechnungen' }: { modus?: 'rechnungen' 
             ) : (
               <StatusMultiSelect value={zahlungsstatus} onChange={setZahlungsstatus} />
             )}
+
+            {typ !== 'eingang' && (
+              <label className="flex items-center gap-1.5 text-sm text-slate-600 dark:text-slate-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={nurUnversendet}
+                  onChange={(e) => setNurUnversendet(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-slate-300 text-blue-600"
+                />
+                Noch nicht versendet
+              </label>
+            )}
           </div>
 
           {/* Fehlermeldung */}
@@ -5813,6 +6273,9 @@ export function RechnungenPage({ modus = 'rechnungen' }: { modus?: 'rechnungen' 
                       </>
                     )}
                     <th className="px-5 py-3 text-center text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide">Status</th>
+                    {typ !== 'eingang' && (
+                      <th className="px-3 py-3 text-center text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide w-16" title="Zuletzt gedruckt oder versendet">Versand</th>
+                    )}
                     {typ !== 'ausgang' && (
                       <th className="px-3 py-3 text-center text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide w-8" title="Beleg angehängt">
                         <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="w-3.5 h-3.5 mx-auto">
@@ -5840,7 +6303,8 @@ export function RechnungenPage({ modus = 'rechnungen' }: { modus?: 'rechnungen' 
                               checked={selectedLsIds.has(r.id)}
                               onChange={e => setSelectedLsIds(prev => {
                                 const next = new Set(prev)
-                                e.target.checked ? next.add(r.id) : next.delete(r.id)
+                                if (e.target.checked) next.add(r.id)
+                                else next.delete(r.id)
                                 return next
                               })}
                             />
@@ -5849,7 +6313,7 @@ export function RechnungenPage({ modus = 'rechnungen' }: { modus?: 'rechnungen' 
                       )}
                       <td className="px-5 py-3 text-slate-500 dark:text-slate-400">{formatDatum(r.datum)}</td>
                       <td className="px-5 py-3 font-mono text-xs text-slate-400 dark:text-slate-500">
-                        {r.rechnungsnummer ?? '—'}
+                        {r.rechnungsnummer ?? (r.ist_entwurf ? 'Entwurf' : '—')}
                         {r.dokument_typ === 'Gutschrift' && <span className="ml-1.5 text-[10px] text-purple-700 dark:text-purple-300 bg-purple-50 dark:bg-purple-950 border border-purple-200 dark:border-purple-800 rounded px-1">Gutschrift</span>}
                         {r.dokument_typ === 'Lieferschein' && (
                           lieferscheinModus
@@ -5867,6 +6331,11 @@ export function RechnungenPage({ modus = 'rechnungen' }: { modus?: 'rechnungen' 
                             aus {r.herkunft_auftrag_nr ?? r.herkunft_proforma_nr}
                           </span>
                         )}
+                        {r.dokument_typ === 'Abschlagsrechnung' && r.abschlag_zu_dokument_nr && (
+                          <span className="ml-1.5 text-[10px] text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded px-1">
+                            aus {r.abschlag_zu_dokument_nr}
+                          </span>
+                        )}
                         {r.ist_entwurf && <span className="ml-1.5 text-[10px] text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950 border border-amber-200 dark:border-amber-800 rounded px-1">Entwurf</span>}
                         {r.storniert && <span className="ml-1.5 text-[10px] text-slate-400 dark:text-slate-500 bg-slate-100 dark:bg-slate-700 border border-slate-200 dark:border-slate-600 rounded px-1">Storniert</span>}
                         {r.rechnungs_kette.length > 1 && (
@@ -5878,6 +6347,12 @@ export function RechnungenPage({ modus = 'rechnungen' }: { modus?: 'rechnungen' 
                           >
                             🔗 Kette anzeigen
                           </button>
+                        )}
+                        {r.typ === 'eingang' && r.externe_belegnr && (
+                          // Issue #581: Rechnungsnummer des Lieferanten sichtbar (war nur durchsuchbar)
+                          <div className="mt-0.5 font-sans text-[11px] text-slate-500 dark:text-slate-400" title="Rechnungsnummer des Lieferanten">
+                            Lief.-Nr. {r.externe_belegnr}
+                          </div>
                         )}
                       </td>
                       <td className="px-5 py-3 text-slate-700 dark:text-slate-200">
@@ -5929,6 +6404,11 @@ export function RechnungenPage({ modus = 'rechnungen' }: { modus?: 'rechnungen' 
                                 ? <span className="text-xs px-2 py-0.5 rounded border bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-950 dark:text-indigo-300 dark:border-indigo-800" title={`Verrechnet in ${r.verrechnet_in_rechnung_nr ?? ''}`}>Verrechnet</span>
                                 : <StatusBadge status={r.zahlungsstatus as 'offen' | 'teilweise' | 'bezahlt' | 'uneinbringlich'} />}
                       </td>
+                      {typ !== 'eingang' && (
+                        <td className="px-3 py-3 text-center">
+                          {r.typ === 'ausgang' && !r.ist_entwurf && <VersandSymbol eintrag={r.letzter_versand} />}
+                        </td>
+                      )}
                       {typ !== 'ausgang' && (
                         <td className="px-3 py-3 text-center">
                           {r.typ === 'eingang' && r.beleg && (
@@ -5998,9 +6478,10 @@ export function RechnungenPage({ modus = 'rechnungen' }: { modus?: 'rechnungen' 
         </div>
       )}
 
-      {!formModus && (
-        <div className="w-[28rem] shrink-0 h-full overflow-hidden">
-          {selectedRechnung ? (
+      {/* Detail-Panel nur bei Auswahl, sonst Liste durchgehend (wie die übrigen Listen) */}
+      {!formModus && selectedRechnung && <DetailTrennlinie detail={detailBreite} />}
+      {!formModus && selectedRechnung && (
+        <div className={`${detailBreite.breiteKlasse} shrink-0 h-full overflow-hidden`} style={detailBreite.style}>
             <RechnungDetail
               key={`${selectedId ?? 0}-${detailVersion}`}
               rechnung={selectedRechnung}
@@ -6041,11 +6522,6 @@ export function RechnungenPage({ modus = 'rechnungen' }: { modus?: 'rechnungen' 
               }}
               onLieferscheinAusRechnung={lieferscheinAktiv ? (id) => lieferscheinAusRechnungMutation.mutate(id) : undefined}
             />
-          ) : (
-            <div className="flex items-center justify-center h-full text-slate-400 dark:text-slate-500 text-sm">
-              Rechnung auswählen
-            </div>
-          )}
         </div>
       )}
 

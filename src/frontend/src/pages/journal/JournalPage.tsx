@@ -1,13 +1,15 @@
 import { useState, useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import { getJournal, getKategorien, getKassenbuchExportUrl, getJournalExportUrl, openUrl, type JournalEintrag, type Schnellbuchung } from '../../api/client'
+import { getJournal, getJournalJahre, getKategorien, getKassenbuchExportUrl, getJournalExportUrl, openUrl, type JournalEintrag, type Schnellbuchung } from '../../api/client'
 import { BuchungForm } from './BuchungForm'
+import { BuchungsHinweisDialog } from '../../components/BuchungsHinweisDialog'
 import { TagesabschlussDialog } from './TagesabschlussDialog'
 import { BuchungDetail } from './BuchungDetail'
 import { SchnellbuchungenLeiste } from './SchnellbuchungenLeiste'
 import { DateInput } from '../../components/DateInput'
 import { journalFilter } from '../../store/filterStore'
+import { betragPasst, jahresAuswahl } from '../../utils/betragssuche'
 
 function formatEuro(val: string | number): string {
   const n = typeof val === 'string' ? parseFloat(val) : val
@@ -25,6 +27,7 @@ function aktuellerMonat(): string {
 }
 
 type FilterModus = 'monat' | 'datum' | 'zeitraum' | 'alle' | 'jahr'
+const STORNOS_AUSBLENDEN_KEY = 'journal_stornos_ausblenden'
 
 function heuteIso(): string {
   return new Date().toISOString().slice(0, 10)
@@ -60,8 +63,23 @@ export function JournalPage() {
 
   const [nurBebuchte, _setNurBebuchte] = useState<boolean>(() => journalFilter.nurBebuchte)
   const setNurBebuchte = (v: boolean) => { journalFilter.nurBebuchte = v; _setNurBebuchte(v) }
+  // Issue #565: Jahr wählbar statt fest das aktuelle Jahr, dazu Text-/Betragssuche
+  const [jahr, _setJahr] = useState<number>(() => journalFilter.jahr)
+  const setJahr = (j: number) => { journalFilter.jahr = j; _setJahr(j) }
+  const [suche, _setSuche] = useState<string>(() => journalFilter.suche)
+  const setSuche = (s: string) => { journalFilter.suche = s; _setSuche(s) }
   const [gruppeIdFilter, setGruppeIdFilter] = useState<number | null>(null)
+  // Issue #602: stornierte Originale + Stornos nur in der Ansicht ausblenden (pro Gerät gespeichert,
+  // Standard eingeblendet). Summen, Exporte und Korrektur-Kette bleiben vollständig.
+  const [stornosAusblenden, _setStornosAusblenden] = useState<boolean>(() => {
+    try { return localStorage.getItem(STORNOS_AUSBLENDEN_KEY) === '1' } catch { return false }
+  })
+  const setStornosAusblenden = (v: boolean) => {
+    _setStornosAusblenden(v)
+    try { localStorage.setItem(STORNOS_AUSBLENDEN_KEY, v ? '1' : '0') } catch {}
+  }
   const [showBuchung, setShowBuchung] = useState(false)
+  const [buchungsHinweis, setBuchungsHinweis] = useState<string | null>(null)  // Issue #497
   const [schnellbuchungWerte, setSchnellbuchungWerte] = useState<Schnellbuchung | null>(null)
   const [showAbschluss, setShowAbschluss] = useState(false)
   const [bearbeitenEintrag, setBearbeitenEintrag] = useState<JournalEintrag | null>(null)
@@ -70,7 +88,7 @@ export function JournalPage() {
   const [exportLaedt, setExportLaedt] = useState(false)
   const [csvErfolg, setCsvErfolg] = useState<string | null>(null)
 
-  const aktivesJahr = new Date().getFullYear()
+  const aktivesJahr = jahr
 
   // "+" öffnet "Neue Buchung" ohne Maus (Issue #356) - nur wenn kein Eingabefeld fokussiert
   // ist (sonst würde z.B. eine "+" im Notizfeld ungewollt den Dialog öffnen) und kein anderer
@@ -101,7 +119,7 @@ export function JournalPage() {
     if (filterModus === 'monat') return t.startsWith(monat) ? t : ''
     if (filterModus === 'datum') return datum === t ? t : ''
     if (filterModus === 'zeitraum') return datumVon <= t && t <= datumBis ? t : ''
-    return t // 'jahr' / 'alle' → immer aktuelles Jahr
+    return t.startsWith(String(jahr)) ? t : '' // 'jahr' / 'alle' → gewähltes Jahr
   }
 
   const filterParams = filterModus === 'monat'
@@ -167,7 +185,8 @@ export function JournalPage() {
   }
 
   const { data: eintraege, isLoading } = useQuery({
-    queryKey: ['journal', filterModus, monat, datum, datumVon, datumBis, art, kategorieId, zahlungsartTyp, gruppeIdFilter],
+    // jahr gehört in den Schlüssel (Issue #603-Folgemeldung): sonst lud ein Jahreswechsel nichts neu
+    queryKey: ['journal', filterModus, monat, datum, datumVon, datumBis, jahr, art, kategorieId, zahlungsartTyp, gruppeIdFilter],
     queryFn: () => gruppeIdFilter
       // Korrektur-Kette anzeigen: ignoriert Datum/Kategorie/Art-Filter bewusst, damit
       // Original+Storno+Neu auch bei abweichendem Datum vollstaendig sichtbar sind.
@@ -203,22 +222,42 @@ export function JournalPage() {
       })
     : eintraege
 
+  // Issue #565: Suche in Beschreibung, Belegnummern, Rechnung, Kunde/Lieferant, Kategorie und Betrag
+  const sucheText = suche.trim().toLowerCase()
+  const eintraegeGefiltert = sucheText && eintraegeSortiert
+    ? eintraegeSortiert.filter((e) =>
+        [e.beschreibung, e.belegnr, e.externe_belegnr, e.rechnung_nr, e.kunde_name, e.lieferant_name,
+         e.kategorie_name, e.storno_belegnr, e.storno_von_belegnr]
+          .some((f) => (f ?? '').toLowerCase().includes(sucheText))
+        || betragPasst(sucheText, e.brutto_betrag) || betragPasst(sucheText, e.netto_betrag))
+    : eintraegeSortiert
+
+  // Issue #602: Ausblenden gilt nicht in der Korrektur-Kette (dort soll alles sichtbar sein)
+  const stornoAusgeblendet = (e: { storniert?: boolean; ist_storno?: boolean }) =>
+    stornosAusblenden && gruppeIdFilter === null && (!!e.storniert || !!e.ist_storno)
+  const eintraegeSichtbar = eintraegeGefiltert?.filter((e) => !stornoAusgeblendet(e))
+  const anzahlAusgeblendet = (eintraegeGefiltert?.length ?? 0) - (eintraegeSichtbar?.length ?? 0)
+
   const gruppenWurzeln = new Set(
     (eintraege ?? []).map(e => e.gruppe_id).filter((g): g is number => g != null)
   )
+
+  const { data: bebuchteJahre } = useQuery({ queryKey: ['journal', 'jahre'], queryFn: getJournalJahre })
 
   const { data: kategorien } = useQuery({
     queryKey: ['kategorien', nurBebuchte],
     queryFn: () => getKategorien(false, nurBebuchte),
   })
 
-  const hatAktiveFilter = art !== '' || kategorieId !== '' || zahlungsartTyp !== '' || filterModus !== 'monat' || nurBebuchte
+  const hatAktiveFilter = art !== '' || kategorieId !== '' || zahlungsartTyp !== '' || filterModus !== 'monat' || nurBebuchte || suche !== ''
 
   function resetFilter() {
     setArt('')
     setKategorieId('')
     setZahlungsartTyp('')
     setNurBebuchte(false)
+    setSuche('')
+    setJahr(new Date().getFullYear())
     setFilterModus('monat')
     setMonat(aktuellerMonat())
     setDatum(heuteIso())
@@ -230,9 +269,9 @@ export function JournalPage() {
     setAktiverEintragId((prev) => (prev === id ? null : id))
   }
 
-  const sumEinnahmen = (eintraege ?? []).reduce(
+  const sumEinnahmen = (eintraegeGefiltert ?? []).reduce(
     (s, e) => e.art === 'Einnahme' ? s + parseFloat(e.brutto_betrag) : s, 0)
-  const sumAusgaben = (eintraege ?? []).reduce(
+  const sumAusgaben = (eintraegeGefiltert ?? []).reduce(
     (s, e) => e.art === 'Ausgabe' ? s + parseFloat(e.brutto_betrag) : s, 0)
   const saldo = sumEinnahmen - sumAusgaben
 
@@ -302,6 +341,18 @@ export function JournalPage() {
 
       {/* Filter */}
       <div className="flex flex-wrap gap-3 mb-4 items-center">
+        {/* Suche (Issue #565) – Strg+F fokussiert sie */}
+        <input
+          type="search"
+          data-search-input
+          value={suche}
+          onChange={(e) => setSuche(e.target.value)}
+          placeholder="Suchen: Text, Belegnr., Betrag…"
+          aria-label="Journal durchsuchen"
+          className={`min-w-[200px] rounded-lg px-3 py-1.5 text-sm focus:outline-none border border-slate-300 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-100 placeholder:text-slate-400 ${
+            suche ? 'ring-2 ring-blue-500' : 'focus:ring-2 focus:ring-blue-500'
+          }`}
+        />
         {/* Modus-Umschalter */}
         <div className="flex rounded-lg border border-slate-300 dark:border-slate-600 overflow-hidden text-sm">
           {(['monat', 'datum', 'zeitraum', 'alle'] as FilterModus[]).map((m) => (
@@ -327,6 +378,16 @@ export function JournalPage() {
             onChange={(e) => setMonat(e.target.value)}
             className="border border-slate-300 rounded-lg px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 dark:bg-slate-700 dark:border-slate-600 dark:text-slate-100"
           />
+        )}
+        {filterModus === 'alle' && (
+          <select
+            value={jahr}
+            onChange={(e) => setJahr(Number(e.target.value))}
+            aria-label="Jahr"
+            className="border border-slate-300 rounded-lg px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 dark:bg-slate-700 dark:border-slate-600 dark:text-slate-100"
+          >
+            {jahresAuswahl(bebuchteJahre, jahr).map((j) => <option key={j} value={j}>{j}</option>)}
+          </select>
         )}
         {filterModus === 'datum' && (
           <DateInput
@@ -413,6 +474,20 @@ export function JournalPage() {
           <option value="unbar">Nur Unbar</option>
         </select>
 
+        {/* Issue #602: stornierte Buchungen ausblenden (nur Ansicht) */}
+        <button
+          onClick={() => setStornosAusblenden(!stornosAusblenden)}
+          aria-pressed={stornosAusblenden}
+          title="Stornierte Buchungen und ihre Stornos ausblenden. Summen, Exporte und die Korrektur-Kette bleiben vollständig."
+          className={`rounded-lg px-3 py-1.5 text-sm border transition-colors whitespace-nowrap ${
+            stornosAusblenden
+              ? 'bg-blue-600 text-white border-blue-600'
+              : 'border-slate-300 dark:border-slate-600 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700'
+          }`}
+        >
+          Stornierte ausblenden
+        </button>
+
         {/* Reset */}
         {hatAktiveFilter && (
           <button
@@ -425,7 +500,7 @@ export function JournalPage() {
         )}
 
         {/* Summen: Saldo links, dann Zugänge/Abgänge über den jeweiligen Spalten */}
-        {!!eintraege?.length && (
+        {!!eintraegeGefiltert?.length && (
           <div className="ml-auto flex items-center text-sm">
             <span className="text-xs font-semibold text-slate-400 dark:text-slate-500 uppercase tracking-wide mr-1.5">Saldo</span>
             <span className={`font-bold mr-4 ${saldo >= 0 ? 'text-green-700 dark:text-green-400' : 'text-red-600 dark:text-red-400'}`}>
@@ -452,6 +527,19 @@ export function JournalPage() {
         </div>
       )}
 
+      {anzahlAusgeblendet > 0 && (
+        <div className="shrink-0 px-6 pb-3">
+          <div className="flex items-center gap-3 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-4 py-2 text-sm text-slate-600 dark:text-slate-300">
+            <span>
+              {anzahlAusgeblendet === 1 ? '1 Buchung ist' : `${anzahlAusgeblendet} Buchungen sind`} ausgeblendet (stornierte Buchungen und ihre Stornos). Die Summen oben zählen sie weiterhin mit.
+            </span>
+            <button onClick={() => setStornosAusblenden(false)} className="ml-auto text-blue-600 dark:text-blue-400 hover:text-blue-800 dark:hover:text-blue-200 font-medium whitespace-nowrap">
+              Einblenden
+            </button>
+          </div>
+        </div>
+      )}
+
       {gruppeIdFilter !== null && (
         <div className="shrink-0 px-6 pb-3">
           <div className="flex items-center gap-3 bg-blue-50 dark:bg-blue-950 border border-blue-200 dark:border-blue-800 rounded-lg px-4 py-2.5 text-sm text-blue-800 dark:text-blue-300">
@@ -469,8 +557,14 @@ export function JournalPage() {
       <div className="bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
         {isLoading ? (
           <p className="text-slate-400 dark:text-slate-500 text-sm p-5">Lade…</p>
-        ) : !eintraege?.length ? (
-          <p className="text-slate-400 dark:text-slate-500 text-sm p-5">Keine Buchungen gefunden.</p>
+        ) : !eintraegeSichtbar?.length ? (
+          <p className="text-slate-400 dark:text-slate-500 text-sm p-5">
+            {anzahlAusgeblendet > 0
+              ? 'Im gewählten Zeitraum gibt es nur stornierte Buchungen, sie sind ausgeblendet.'
+              : sucheText && eintraege?.length
+              ? `Keine Buchung zu „${suche.trim()}“ im gewählten Zeitraum gefunden.`
+              : 'Keine Buchungen gefunden.'}
+          </p>
         ) : (
           <table className="w-full text-sm">
             <thead>
@@ -497,7 +591,7 @@ export function JournalPage() {
               </tr>
             </thead>
             <tbody>
-              {eintraegeSortiert!.map((e) => {
+              {eintraegeSichtbar!.map((e) => {
                 const istAktiv = aktiverEintragId === e.id
                 const bereitsStorniert = !!e.storniert
                 const istStorno = !!e.ist_storno
@@ -537,6 +631,9 @@ export function JournalPage() {
                           >
                             🧾 {e.rechnung_nr} ↗
                           </button>
+                        )}
+                        {e.kategorie_name && (
+                          <span className="ml-2 text-xs text-slate-400 dark:text-slate-500">· {e.kategorie_name}</span>
                         )}
                         {e.steuerbefreiung_grund && (
                           <span className="ml-2 text-xs text-slate-400 dark:text-slate-500">({e.steuerbefreiung_grund})</span>
@@ -619,8 +716,11 @@ export function JournalPage() {
             kategorie_id: String(schnellbuchungWerte.kategorie_id),
           } : undefined}
           onClose={() => { setShowBuchung(false); setBearbeitenEintrag(null); setSchnellbuchungWerte(null) }}
-          onSuccess={() => { setShowBuchung(false); setBearbeitenEintrag(null); setSchnellbuchungWerte(null) }}
+          onSuccess={(_id, hinweis) => { setShowBuchung(false); setBearbeitenEintrag(null); setSchnellbuchungWerte(null); setBuchungsHinweis(hinweis ?? null) }}
         />
+      )}
+      {buchungsHinweis && (
+        <BuchungsHinweisDialog text={buchungsHinweis} onClose={() => setBuchungsHinweis(null)} />
       )}
       {showAbschluss && (
         <TagesabschlussDialog

@@ -25,13 +25,54 @@ async function getBaseUrl(): Promise<string> {
   return _baseUrl
 }
 
+// --- Sitzungstoken (Security-Audit F4 Teil 2) ---
+// Tauri erzeugt pro App-Start ein Zufallstoken und gibt es nur dem Hauptfenster per IPC.
+// Jeder API-Aufruf schickt es als „Authorization: Bearer …“ mit, sonst antwortet das Backend 401.
+// Im Vite-Dev-Modus hängt der Vite-Proxy den Header an (RECHNUNGSFEE_TOKEN, vite.config.ts).
+let _token: Promise<string | null> | null = null
+
+function getBackendToken(): Promise<string | null> {
+  if (_token === null) {
+    _token = !isTauri() || import.meta.env.DEV
+      ? Promise.resolve(null)
+      : invoke<string>('get_backend_token')
+  }
+  return _token
+}
+
+/** fetch() gegen die lokale API – ergänzt das Sitzungstoken. Für alle Aufrufe ans Backend
+ *  verwenden statt fetch() direkt (sonst 401). Fremde URLs (https://…) nicht hierüber laden. */
+export async function apiFetch(url: string, init?: RequestInit): Promise<Response> {
+  const token = await getBackendToken()
+  if (!token) return fetch(url, init)
+  const headers = new Headers(init?.headers)
+  headers.set('Authorization', `Bearer ${token}`)
+  return fetch(url, { ...init, headers })
+}
+
+/** Security-Audit F4 Teil 2: Datei-URLs für Fenster, iframe und <img> können keinen
+ *  Authorization-Header senden. Das Backend stellt dafür einen Kurzzeit-Link (exp/sig) aus,
+ *  gebunden an Pfad + Query – deshalb als LETZTER Schritt, nachdem die URL fertig ist.
+ *  Ohne Sitzungstoken (Vite-Dev-Modus, der Proxy hängt den Header an) bleibt die URL unverändert. */
+export async function signiereUrl(url: string): Promise<string> {
+  if (url.startsWith('blob:') || /[?&]sig=/.test(url) || !(await getBackendToken())) return url
+  const res = await apiFetch(`${await getBaseUrl()}/signierte-url`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url }),
+  })
+  if (!res.ok) throw new Error(`Link konnte nicht erstellt werden: ${res.status}`)
+  return (await res.json()).url
+}
+
 /** Wartet bis das Backend antwortet (max. 300 × 200 ms = 60 s).
  *  Nach einem Update scannt Windows Defender die neue backend.exe und PyInstaller
  *  extrahiert sich neu – das dauert typisch 20–60 s. */
 async function waitForBackend(baseUrl: string): Promise<void> {
   for (let i = 0; i < 300; i++) {
     try {
-      const res = await fetch(`${baseUrl}/setup/status`)
+      // Issue #593: /profile/start antwortet auch bei gesperrtem Profil (setup/status dann 423)
+      const res = await apiFetch(`${baseUrl}/profile/start`)
       if (res.ok) return
     } catch {
       // Backend noch nicht bereit
@@ -56,7 +97,7 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   await _backendReady  // Wartet bis Backend bereit ist (nach Update kann das 30–60 s dauern)
   const base = await getBaseUrl()
   const isFormData = options?.body instanceof FormData
-  const res = await fetch(`${base}${path}`, {
+  const res = await apiFetch(`${base}${path}`, {
     headers: isFormData ? {} : { 'Content-Type': 'application/json' },
     ...options,
   })
@@ -84,7 +125,7 @@ export async function getApiBase(): Promise<string> {
 export async function openUrl(url: string) {
   const isDownload = url.includes('format=csv') || /\.(csv|zip)(\?|$)/i.test(url)
   if (isDownload) {
-    const res = await fetch(url)
+    const res = await apiFetch(url)
     if (!res.ok) throw new Error(`Download fehlgeschlagen: ${res.status}`)
     const blob = await res.blob()
     const cd = res.headers.get('Content-Disposition') ?? ''
@@ -94,6 +135,9 @@ export async function openUrl(url: string) {
     return
   }
   if (isTauri()) {
+    // Dev-Modus: Basis ist relativ (/api über den Vite-Proxy) – sonst landete die Adresse bei
+    // open_url und scheiterte still (Berichts-PDFs öffneten unter tauri:dev gar nicht)
+    if (url.startsWith('/')) url = new URL(url, window.location.href).toString()
     const isLocal = url.startsWith('http://127.0.0.1') || url.startsWith('http://localhost')
       || url.startsWith('blob:')
     if (isLocal) {
@@ -145,8 +189,16 @@ export function dokumentPdfUrl(
 }
 
 /** Öffnet ein Dokument in einem neuen Tauri-WebView-Fenster (eigenes OS-Fenster).
- *  Funktioniert für HTTP-URLs und blob:-URLs gleichermaßen. */
+ *  Adressen des Backends öffnet Rust (oeffne_pdf_fenster), damit unter Linux das
+ *  Speichern-Symbol des PDF-Betrachters mit Download-Ordner, sprechendem Namen und Hinweis
+ *  speichert (Issue #544). blob:-URLs kann nur das Frontend selbst öffnen. */
 export async function openInPdfWindow(url: string, title = 'Dokument') {
+  if (!url.startsWith('blob:')) {
+    // Dev-Modus: relative /api-Adresse (Vite-Proxy) – das neue Fenster braucht eine absolute
+    const absolut = await signiereUrl(new URL(url, window.location.href).toString())
+    await invoke('oeffne_pdf_fenster', { url: absolut, titel: title })
+    return
+  }
   const { WebviewWindow } = await import('@tauri-apps/api/webviewWindow')
   const label = `pdf-${Date.now()}`
   new WebviewWindow(label, {
@@ -173,19 +225,45 @@ export const setKassenbestand = (betrag: string) =>
     body: JSON.stringify({ betrag }),
   })
 export const getKleinunternehmerUmsatz = () =>
-  request<{ jahr: number; umsatz_netto: number; grenze_kritisch: number; grenze_warnung: number }>('/setup/kleinunternehmer-umsatz')
+  request<{
+    jahr: number; umsatz_netto: number; grenze_kritisch: number; grenze_warnung: number
+    // Issue #491
+    ist_gruendungsjahr: boolean; umsatz_extern: number
+    vorjahr: number; umsatz_vorjahr: number; grenze_vorjahr: number; vorjahr_ueberschritten: boolean
+  }>('/setup/kleinunternehmer-umsatz')
 
 // --- Profilmanager ---
-export type ProfilItem = { name: string; aktiv: boolean }
-export const getProfile = () => request<{ profile: ProfilItem[]; archiviert: string[] }>('/profile')
-export const createProfil = (name: string) =>
+// Issue #593: passwort = Profil ist mit Passwort gesperrt
+export type ProfilItem = { name: string; aktiv: boolean; passwort: boolean }
+export type ProfilListe = { profile: ProfilItem[]; archiviert: string[]; auswahl_beim_start: boolean }
+export const getProfile = () => request<ProfilListe>('/profile')
+export const createProfil = (name: string, passwort?: string) =>
   request<{ neustart_erforderlich: boolean }>('/profile', {
     method: 'POST',
-    body: JSON.stringify({ name }),
+    body: JSON.stringify({ name, passwort: passwort || null }),
   })
-export const aktiviereProfil = (name: string) =>
+export const aktiviereProfil = (name: string, passwort?: string) =>
   request<{ neustart_erforderlich: boolean }>(`/profile/${encodeURIComponent(name)}/aktivieren`, {
     method: 'POST',
+    body: JSON.stringify({ passwort: passwort || null }),
+  })
+// Issue #593: Startbildschirm (auch bei gesperrtem Profil erreichbar)
+export type ProfilStart = { profile: ProfilItem[]; gesperrt: boolean; auswahl_anzeigen: boolean }
+export const getProfilStart = () => request<ProfilStart>('/profile/start')
+export const meldeProfilAn = (name: string, passwort?: string) =>
+  request<{ neustart_erforderlich: boolean }>(`/profile/${encodeURIComponent(name)}/anmelden`, {
+    method: 'POST',
+    body: JSON.stringify({ passwort: passwort || null }),
+  })
+export const setzeProfilPasswort = (name: string, altesPasswort: string, neuesPasswort: string) =>
+  request<ProfilListe>(`/profile/${encodeURIComponent(name)}/passwort`, {
+    method: 'POST',
+    body: JSON.stringify({ altes_passwort: altesPasswort || null, neues_passwort: neuesPasswort || null }),
+  })
+export const setzeProfilStartEinstellungen = (auswahlBeimStart: boolean) =>
+  request<ProfilListe>('/profile/start/einstellungen', {
+    method: 'PUT',
+    body: JSON.stringify({ auswahl_beim_start: auswahlBeimStart }),
   })
 export const benenneProfilUm = (name: string, neuerName: string) =>
   request<{ neustart_erforderlich: boolean }>(`/profile/${encodeURIComponent(name)}`, {
@@ -212,6 +290,13 @@ export const loescheArchiviertesProfil = (name: string, bestaetigung: string) =>
   })
 
 // --- Unternehmen ---
+// Issue #492: Befreiungsgründe nach § 4 UStG (Schlüssel wie STEUERBEFREIUNGEN_4 im Backend)
+export type SteuerbefreiungSchluessel = '4_nr_14' | '4_nr_21'
+export const STEUERBEFREIUNGEN_4: { wert: SteuerbefreiungSchluessel; label: string; paragraph: string }[] = [
+  { wert: '4_nr_14', label: 'Heilberufe (Ärzte, Heilpraktiker, Physiotherapie, Hebammen …)', paragraph: '§ 4 Nr. 14 UStG' },
+  { wert: '4_nr_21', label: 'Unterricht (Schulen, Bildungseinrichtungen, freie Lehrkräfte)', paragraph: '§ 4 Nr. 21 UStG' },
+]
+
 export type Unternehmen = {
   id?: number
   firmenname: string
@@ -232,6 +317,13 @@ export type Unternehmen = {
   est_vorauszahlungen_aktiv: boolean
   gewst_vorauszahlungen_aktiv: boolean
   ist_kleinunternehmer: boolean
+  // Issue #491: Gründungsjahr + Umsatz vor RechnungsFee (nur für die Kleinunternehmer-Warnung)
+  taetigkeit_beginn?: string | null
+  umsatz_extern_jahr?: number | null
+  umsatz_extern_vorjahr?: string | number | null
+  umsatz_extern_startjahr?: string | number | null
+  // Issue #492: steuerfreie Umsätze nach § 4 UStG
+  steuerbefreiung_4?: SteuerbefreiungSchluessel | null
   bezieht_transferleistungen: boolean
   geburtsdatum?: string | null
   bg_nummer?: string | null
@@ -260,6 +352,8 @@ export type Unternehmen = {
   anrede_fallback?: string | null
   pdf_vorlage?: number
   pdf_positionsnummern?: boolean
+  pdf_artikelnummer?: boolean  // Issue #562: Spalte „Art.-Nr.“ auf Dokumenten
+  pdf_positionsdatum?: boolean  // Issue #594: Spalte „Datum“ und Datumsfeld je Position
   logo_pfad?: string | null
   mail_betreff_vorlage?: string | null
   mail_text_vorlage?: string | null
@@ -269,16 +363,22 @@ export type Unternehmen = {
   mail_text_proforma?: string | null
   mail_betreff_auftrag?: string | null
   mail_text_auftrag?: string | null
+  mail_betreff_mahnung?: string | null  // Issue #561
+  mail_text_mahnung?: string | null
   mail_signatur?: string | null
   smtp_aktiv?: boolean
   smtp_host?: string | null
   smtp_port?: number
   smtp_ssl?: boolean
   smtp_user?: string | null
-  smtp_passwort?: string | null
+  smtp_passwort_gesetzt?: boolean   // Security-Audit F6: Passwort selbst kommt nie zurück
   smtp_von_adresse?: string | null
   smtp_zertifikat_ignorieren?: boolean
   smtp_zertifikat_fingerprint?: string | null
+  // Issue #596: Kopie gesendeter Mails per IMAP im Ordner „Gesendet“
+  gesendet_imap_aktiv?: boolean
+  gesendet_imap_host?: string | null
+  gesendet_imap_port?: number
   thunderbird_aktiv?: boolean
   // Issue #451: Rechnungspostfach per IMAP
   postfach_aktiv?: boolean
@@ -286,12 +386,14 @@ export type Unternehmen = {
   imap_port?: number
   imap_ssl?: boolean
   imap_user?: string | null
-  imap_passwort?: string | null
+  imap_passwort_gesetzt?: boolean
   imap_ordner?: string
   imap_beim_start?: boolean
+  imap_intervall_minuten?: number  // Issue #592: 0 = aus
   imap_zertifikat_ignorieren?: boolean
   imap_zertifikat_fingerprint?: string | null
   zugferd_anhaenge_aktiv?: boolean
+  oeffentliche_auftraggeber_aktiv?: boolean
   unterschrift_bild?: string | null
   unterschrift_auf_rechnung?: boolean
   standard_zahlungsziel?: number
@@ -310,10 +412,10 @@ export type Unternehmen = {
   profilmanager_aktiv?: boolean
   backup_extern_pfad_1?: string | null
   backup_extern_pfad_2?: string | null
-  backup_extern_passwort?: string | null
+  backup_extern_passwort_gesetzt?: boolean
   backup_extern_anzahl?: number
   backup_smb_benutzer?: string | null
-  backup_smb_passwort?: string | null
+  backup_smb_passwort_gesetzt?: boolean
   backup_extern_pfad_1_lokal_ok?: boolean
   backup_extern_pfad_2_lokal_ok?: boolean
   datev_beraternummer?: string | null
@@ -342,14 +444,28 @@ export type Unternehmen = {
 export const getUnternehmen = () => request<Unternehmen | null>('/unternehmen')
 export const createUnternehmen = (data: Unternehmen) =>
   request<Unternehmen>('/unternehmen', { method: 'POST', body: JSON.stringify(data) })
-export const updateUnternehmen = (data: Partial<Unternehmen>) =>
+/** Security-Audit F6: Passwörter werden nur geschrieben. Leer/nicht gesendet = unverändert,
+ *  `<feld>_entfernen: true` löscht das hinterlegte Passwort. */
+export interface UnternehmenGeheimnisEingabe {
+  smtp_passwort?: string | null
+  imap_passwort?: string | null
+  backup_extern_passwort?: string | null
+  backup_smb_passwort?: string | null
+  smtp_passwort_entfernen?: boolean
+  imap_passwort_entfernen?: boolean
+  backup_extern_passwort_entfernen?: boolean
+  backup_smb_passwort_entfernen?: boolean
+}
+export type UnternehmenEingabe = Partial<Unternehmen> & UnternehmenGeheimnisEingabe
+
+export const updateUnternehmen = (data: UnternehmenEingabe) =>
   request<Unternehmen>('/unternehmen', { method: 'PUT', body: JSON.stringify(data) })
 
 export async function uploadLogo(file: File): Promise<Unternehmen> {
   const base = await getBaseUrl()
   const form = new FormData()
   form.append('file', file)
-  const res = await fetch(`${base}/unternehmen/logo`, { method: 'POST', body: form })
+  const res = await apiFetch(`${base}/unternehmen/logo`, { method: 'POST', body: form })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }))
     throw new Error(err.detail ?? 'Logo-Upload fehlgeschlagen')
@@ -359,16 +475,16 @@ export async function uploadLogo(file: File): Promise<Unternehmen> {
 
 export async function deleteLogo(): Promise<void> {
   const base = await getBaseUrl()
-  const res = await fetch(`${base}/unternehmen/logo`, { method: 'DELETE' })
+  const res = await apiFetch(`${base}/unternehmen/logo`, { method: 'DELETE' })
   if (!res.ok && res.status !== 204) {
     const err = await res.json().catch(() => ({ detail: res.statusText }))
     throw new Error(err.detail ?? 'Logo löschen fehlgeschlagen')
   }
 }
 
-export async function getLogoUrl(): Promise<string> {
+export async function getLogoUrl(version?: number): Promise<string> {
   const base = await getBaseUrl()
-  return `${base}/unternehmen/logo`
+  return signiereUrl(`${base}/unternehmen/logo${version ? `?v=${version}` : ''}`)
 }
 
 // --- Konten ---
@@ -383,6 +499,7 @@ export type Konto = {
   kontotyp: 'geschaeftlich' | 'mischkonto' | 'privat'
   ist_standard: boolean
   datev_kontonummer?: string | null
+  kontoinhaber?: string | null  // Issue #604: Empfänger im QR-Code, leer = Firmenname
   aktiv?: boolean
   erstellt_am?: string
 }
@@ -394,6 +511,10 @@ export const updateKonto = (id: number, data: Partial<Omit<Konto, 'id' | 'erstel
   request<Konto>(`/konten/${id}`, { method: 'PUT', body: JSON.stringify(data) })
 export const deleteKonto = (id: number) =>
   request<void>(`/konten/${id}`, { method: 'DELETE' })
+/** Nächste freie DATEV-Nummer für ein Konto (Bank 1–5 im Kontenrahmen) + Geldtransit-Nummer */
+export const getKontoDatevVorschlag = (kontoart: Konto['kontoart'], kontoId?: number) =>
+  request<{ kontonummer: string | null; geldtransit: string }>(
+    `/konten/datev-vorschlag?kontoart=${kontoart}${kontoId ? `&konto_id=${kontoId}` : ''}`)
 
 // --- Kategorien ---
 export type Kategorie = {
@@ -409,12 +530,15 @@ export type Kategorie = {
   user_modified_skr04: boolean
   eks_kategorie?: string
   euer_zeile?: number
+  steuerfrei_paragraf?: SteuerfreiParagraf | null  // Issue #567
   vorsteuer_prozent: string
   ust_satz_standard: number
   ist_system: boolean
   aktiv: boolean
   beschreibung: string | null
 }
+// Issue #567: steuerfreie Einnahmen nach § 3 EStG (Übungsleiter / Ehrenamt)
+export type SteuerfreiParagraf = '3_26' | '3_26a'
 export type KategorieCreate = {
   name: string
   kontenart: string
@@ -425,6 +549,7 @@ export type KategorieCreate = {
   vorsteuer_prozent?: number
   ust_satz_standard?: number
   beschreibung?: string | null
+  steuerfrei_paragraf?: SteuerfreiParagraf | null
 }
 export const getKategorien = (nurAktive = false, nurBebuchte = false) => {
   const params = new URLSearchParams()
@@ -460,11 +585,14 @@ export type JournalEintrag = {
   beschreibung: string
   kategorie_id: number | null
   kategorie_kontenart: string | null
+  kategorie_name?: string | null
   kunde_id: number | null
   kunde_name: string | null
   kunde_email: string | null
   kunde_zugferd_aktiv: boolean
-  zahlungsart: 'Bar' | 'Karte' | 'Bank' | 'PayPal' | 'Keine'
+  lieferant_id?: number | null    // Issue #566
+  lieferant_name?: string | null
+  zahlungsart: 'Bar' | 'Karte' | 'Bank' | 'PayPal' | 'Keine' | 'Privat'  // Privat: Issue #470
   art: 'Einnahme' | 'Ausgabe'
   netto_betrag: string
   ust_satz: string
@@ -488,10 +616,13 @@ export type JournalEintrag = {
   gruppe_id?: number | null
   beleg_id?: number | null
   beleg?: Beleg | null
+  belege_anhaenge?: JournalAnhang[]   // Issue #568 Stufe 2: alle Belege der Buchung
   storniert?: boolean
   storno_belegnr?: string | null
   ist_storno?: boolean
   storno_von_belegnr?: string | null
+  // Issue #497: Hinweis beim Buchen einer freien ig. Lieferung ab dem Stichtag (nur in der Antwort aufs Buchen)
+  hinweis?: string | null
 }
 
 export type JournalEintragCreate = {
@@ -499,7 +630,8 @@ export type JournalEintragCreate = {
   beschreibung: string
   kategorie_id?: number
   kunde_id?: number
-  zahlungsart: 'Bar' | 'Karte' | 'Bank' | 'PayPal' | 'Keine'
+  lieferant_id?: number  // Issue #566: nur bei Ausgaben
+  zahlungsart: 'Bar' | 'Karte' | 'Bank' | 'PayPal' | 'Keine' | 'Privat'  // Privat: Issue #470
   art: 'Einnahme' | 'Ausgabe'
   brutto_betrag: string
   ust_satz: string
@@ -531,6 +663,11 @@ function toQuery(params: Record<string, string | number | string[] | undefined |
   return teile.length ? `?${teile.join('&')}` : ''
 }
 
+// Issue #565: Jahre mit Buchungen bzw. Transaktionen für die Jahresauswahl
+export const getJournalJahre = () => request<number[]>('/journal/jahre')
+export const getBankTransaktionsJahre = (kontoId: number) =>
+  request<number[]>(`/bank-import/${kontoId}/jahre`)
+
 export const getJournal = (filter?: {
   monat?: string
   datum_von?: string
@@ -539,6 +676,7 @@ export const getJournal = (filter?: {
   art?: string
   zahlungsart_typ?: 'bar' | 'unbar'
   gruppe_id?: number
+  lieferant_id?: number  // Issue #566: direkte Ausgaben eines Lieferanten
 }) => request<JournalEintrag[]>(`/journal${toQuery(filter ?? {})}`)
 export const createJournaleintrag = (data: JournalEintragCreate) =>
   request<JournalEintrag>('/journal', { method: 'POST', body: JSON.stringify(data) })
@@ -563,11 +701,13 @@ export type SplitPosition = {
 export type SplitBuchungCreate = {
   datum: string
   art: 'Einnahme' | 'Ausgabe'
-  zahlungsart: 'Bar' | 'Karte' | 'Bank' | 'PayPal' | 'Keine'
+  zahlungsart: 'Bar' | 'Karte' | 'Bank' | 'PayPal' | 'Keine' | 'Privat'  // Privat: Issue #470
   externe_belegnr?: string
   kunde_id?: number
+  lieferant_id?: number  // Issue #566: nur bei Ausgaben
   positionen: SplitPosition[]
   beleg_id?: number
+  beleg_ids?: number[]  // Issue #568 Stufe 2
 }
 
 export const createSplitBuchung = (data: SplitBuchungCreate) =>
@@ -623,10 +763,12 @@ export const getJournalExportUrl = async (
 }
 
 export const korrigiereZahlung = (
-  rechnungId: number, journalId: number, neuesDatum: string, neuerBetrag?: string
+  rechnungId: number, journalId: number, neuesDatum: string, neuerBetrag?: string,
+  neueZahlungsart?: 'Bar' | 'Karte' | 'Bank' | 'PayPal' | 'Privat',  // Issue #576, Privat #470
 ) =>
   request<Rechnung>(`/rechnungen/${rechnungId}/zahlung/${journalId}/korrigieren`, {
-    method: 'PUT', body: JSON.stringify({ neues_datum: neuesDatum, neuer_betrag: neuerBetrag || undefined }),
+    method: 'PUT',
+    body: JSON.stringify({ neues_datum: neuesDatum, neuer_betrag: neuerBetrag || undefined, neue_zahlungsart: neueZahlungsart }),
   })
 
 export const getRechnungenExportUrl = async (
@@ -739,6 +881,8 @@ export type Kunde = {
   z_hd?: string
   notizen?: string
   zugferd_aktiv?: boolean
+  oeffentlicher_auftraggeber?: boolean
+  leitweg_id?: string | null
   skonto_prozent?: number | null
   skonto_tage?: number | null
   ust_idnr_validiert?: boolean
@@ -768,7 +912,9 @@ export type KundeLieferadresse = {
   id?: number
   kunde_id?: number
   bezeichnung?: string
+  name?: string  // Issue #495: leer = Name/Firma aus den Stammdaten
   z_hd?: string
+  email?: string
   strasse?: string
   hausnummer?: string
   plz?: string
@@ -809,7 +955,7 @@ export const uploadKundeBeleg = async (kundeId: number, datei: File, bezeichnung
   fd.append('bezeichnung', bezeichnung)
   if (loeschdatum) fd.append('loeschdatum', loeschdatum)
   const base = await getBaseUrl()
-  const res = await fetch(`${base}/kunden/${kundeId}/belege`, { method: 'POST', body: fd })
+  const res = await apiFetch(`${base}/kunden/${kundeId}/belege`, { method: 'POST', body: fd })
   if (!res.ok) throw new Error(await res.text())
   return res.json() as Promise<KundeBeleg>
 }
@@ -843,7 +989,7 @@ export const uploadZugferdAnhang = async (rechnungId: number, datei: File, bezei
   fd.append('datei', datei)
   fd.append('bezeichnung', bezeichnung)
   const base = await getBaseUrl()
-  const res = await fetch(`${base}/rechnungen/${rechnungId}/zugferd-anhaenge`, { method: 'POST', body: fd })
+  const res = await apiFetch(`${base}/rechnungen/${rechnungId}/zugferd-anhaenge`, { method: 'POST', body: fd })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }))
     throw new Error(err.detail ?? 'Anhang-Upload fehlgeschlagen')
@@ -1009,8 +1155,12 @@ export async function eksHalbjahresPdf(start: string, art: string, zeitraum?: { 
 // --- Export ---
 export async function downloadGobdExport(jahr: number): Promise<string> {
   const base = await getBaseUrl()
-  const res = await fetch(`${base}/export/gobd?jahr=${jahr}`)
-  if (!res.ok) throw new Error('Export fehlgeschlagen')
+  const res = await apiFetch(`${base}/export/gobd?jahr=${jahr}`)
+  if (!res.ok) {
+    // Begründung des Backends anzeigen (z. B. 404 „Keine Daten für das Jahr …“, 401 Sitzungstoken)
+    const detail = await res.json().then(j => j.detail).catch(() => null)
+    throw new Error(typeof detail === 'string' ? detail : `Export fehlgeschlagen (${res.status})`)
+  }
   const blob = await res.blob()
   const filename = `gobd_export_${jahr}.zip`
   await _triggerBlobDownload(blob, filename)
@@ -1022,7 +1172,7 @@ export async function downloadBuchhalterCsv(
   bis: string,
 ): Promise<{ filename: string; eintraege: number }> {
   const base = await getBaseUrl()
-  const res = await fetch(`${base}/export/buchhalter-csv?von=${von}&bis=${bis}`)
+  const res = await apiFetch(`${base}/export/buchhalter-csv?von=${von}&bis=${bis}`)
   if (!res.ok) throw new Error('CSV-Export fehlgeschlagen')
   const eintraege = Number(res.headers.get('X-Buchhalter-Eintraege') ?? '0')
   const blob = await res.blob()
@@ -1037,13 +1187,17 @@ export async function downloadDatevBuchungsstapel(
   von: string,
   bis: string,
   mitBelegen: boolean = true,
-): Promise<{ filename: string; eintraege: number; uebersprungen: number; leer_konto: number; belege: number | null }> {
+): Promise<{ filename: string; eintraege: number; uebersprungen: number; leer_konto: number; belege: number | null; verrechnung: number; verrechnung_belege: string[]; geldtransit_kollision: number }> {
   const base = await getBaseUrl()
-  const res = await fetch(`${base}/datev/buchungsstapel?von=${von}&bis=${bis}&mit_belegen=${mitBelegen}`)
+  const res = await apiFetch(`${base}/datev/buchungsstapel?von=${von}&bis=${bis}&mit_belegen=${mitBelegen}`)
   if (!res.ok) throw new Error('DATEV-Export fehlgeschlagen')
   const eintraege = Number(res.headers.get('X-Datev-Eintraege') ?? '0')
   const uebersprungen = Number(res.headers.get('X-Datev-Uebersprungen') ?? '0')
   const leer_konto = Number(res.headers.get('X-Datev-LeerKonto') ?? '0')
+  const verrechnung = Number(res.headers.get('X-Datev-Verrechnung') ?? '0')
+  const verrechnung_belege = decodeURIComponent(res.headers.get('X-Datev-Verrechnung-Belege') ?? '')
+    .split(',').filter(Boolean)
+  const geldtransit_kollision = Number(res.headers.get('X-Datev-Geldtransit-Kollision') ?? '0')
   const belegeHeader = res.headers.get('X-Datev-Belege')
   const belege = belegeHeader !== null ? Number(belegeHeader) : null
   const blob = await res.blob()
@@ -1051,13 +1205,13 @@ export async function downloadDatevBuchungsstapel(
   const match = cd.match(/filename="?([^"]+)"?/)
   const filename = match?.[1] ?? `DATEV_Buchungsstapel_${von}_${bis}.${mitBelegen ? 'zip' : 'csv'}`
   await _triggerBlobDownload(blob, filename)
-  return { filename, eintraege, uebersprungen, leer_konto, belege }
+  return { filename, eintraege, uebersprungen, leer_konto, belege, verrechnung, verrechnung_belege, geldtransit_kollision }
 }
 
 // --- Backup ---
 export async function downloadBackup(): Promise<string> {
   const base = await getBaseUrl()
-  const res = await fetch(`${base}/backup/download`)
+  const res = await apiFetch(`${base}/backup/download`)
   if (!res.ok) throw new Error('Backup-Download fehlgeschlagen')
   const blob = await res.blob()
   const cd = res.headers.get('Content-Disposition') ?? ''
@@ -1065,15 +1219,8 @@ export async function downloadBackup(): Promise<string> {
   const filename = match?.[1] ?? 'rechnungsfee_backup.db'
 
   if (isTauri()) {
-    const { save } = await import('@tauri-apps/plugin-dialog')
-    const { invoke } = await import('@tauri-apps/api/core')
-    const savePath = await save({
-      defaultPath: filename,
-      filters: [{ name: 'ZIP-Archiv', extensions: ['zip'] }],
-    })
+    const savePath = await _speichernUnter(blob, filename, 'ZIP-Archiv', ['zip'])
     if (!savePath) return '' // Abgebrochen
-    const data = Array.from(new Uint8Array(await blob.arrayBuffer()))
-    await invoke('write_bytes_to_path', { path: savePath, data })
     return savePath.split(/[\\/]/).pop() ?? filename
   }
 
@@ -1086,7 +1233,7 @@ export async function uploadBackupWiederherstellen(datei: File, passwort?: strin
   const form = new FormData()
   form.append('datei', datei)
   if (passwort) form.append('passwort', passwort)
-  const res = await fetch(`${base}/backup/wiederherstellen`, { method: 'POST', body: form })
+  const res = await apiFetch(`${base}/backup/wiederherstellen`, { method: 'POST', body: form })
   if (!res.ok) {
     const err = await res.json().catch(() => ({}))
     throw new Error(err.detail ?? 'Wiederherstellung fehlgeschlagen')
@@ -1147,23 +1294,30 @@ export const wiederherstellenLokal = (dateiname: string) =>
     body: JSON.stringify({ dateiname }),
   })
 
+/** Tauri: nativer Speichern-Dialog und Schreiben in einem Schritt in Rust (speichern_unter,
+ *  Security-Audit F12) – das Frontend kann selbst keinen Zielpfad mehr vorgeben.
+ *  Rückgabe: gewählter Pfad, null = abgebrochen. */
+async function _speichernUnter(blob: Blob, dateiname: string, filterName: string | null, endungen: string[]): Promise<string | null> {
+  const data = Array.from(new Uint8Array(await blob.arrayBuffer()))
+  return invoke<string | null>('speichern_unter', { dateiname, filterName, endungen, data })
+}
+
 /** Speichert einen Blob als Datei - unter Tauri über den nativen Speichern-Dialog
- *  (@tauri-apps/plugin-dialog + write_bytes_to_path), sonst über <a download>.
+ *  (_speichernUnter), sonst über <a download>.
  *  Der <a download>-Weg ist unter Linux (WebKitGTK) nicht zuverlässig verdrahtet - der Klick
  *  löst dort keinen sichtbaren Download aus (unter Windows/WebView2 schon), deshalb der
  *  Tauri-Zweig für alle Plattformen einheitlich über den nativen Dialog. */
+/** Lädt eine Backend-Adresse herunter und speichert sie als Datei (Issue #582: Mail ohne SMTP). */
+export async function ladeDateiHerunter(url: string, dateiname: string): Promise<void> {
+  const res = await apiFetch(url)
+  if (!res.ok) throw new Error(`Download fehlgeschlagen: ${res.status}`)
+  await _triggerBlobDownload(await res.blob(), dateiname)
+}
+
 async function _triggerBlobDownload(blob: Blob, filename: string) {
   if (isTauri()) {
-    const { save } = await import('@tauri-apps/plugin-dialog')
-    const { invoke } = await import('@tauri-apps/api/core')
     const ext = filename.includes('.') ? filename.split('.').pop()!.toLowerCase() : undefined
-    const savePath = await save({
-      defaultPath: filename,
-      filters: ext ? [{ name: ext.toUpperCase(), extensions: [ext] }] : undefined,
-    })
-    if (!savePath) return // Abgebrochen
-    const data = Array.from(new Uint8Array(await blob.arrayBuffer()))
-    await invoke('write_bytes_to_path', { path: savePath, data })
+    await _speichernUnter(blob, filename, ext ? ext.toUpperCase() : null, ext ? [ext] : [])
     return
   }
 
@@ -1177,9 +1331,13 @@ async function _triggerBlobDownload(blob: Blob, filename: string) {
   URL.revokeObjectURL(url)
 }
 
+/** Öffentlicher Zugang zu _triggerBlobDownload für Seiten/Komponenten (Issue #532: Muster-CSV
+ *  lief über ein eigenes <a download>, das in der Desktop-App nichts herunterlud). */
+export const speichereBlob = (blob: Blob, filename: string) => _triggerBlobDownload(blob, filename)
+
 /** Lädt eine ELSTER-Exportdatei; die Backend-Meldung (z. B. 422) wird als Fehlertext durchgereicht. */
 async function _downloadElsterDatei(pfad: string, fallbackName: string): Promise<string> {
-  const res = await fetch(`${await getBaseUrl()}${pfad}`)
+  const res = await apiFetch(`${await getBaseUrl()}${pfad}`)
   if (!res.ok) {
     const detail = await res.json().then(j => j.detail).catch(() => null)
     throw new Error(typeof detail === 'string' ? detail : `Export fehlgeschlagen (${res.status})`)
@@ -1193,13 +1351,48 @@ async function _downloadElsterDatei(pfad: string, fallbackName: string): Promise
  *  Für den Mail-Workflow: User speichert die PDF und hängt sie manuell an. */
 export async function downloadPdfForMail(rechnungId: number): Promise<void> {
   const base = await getBaseUrl()
-  const res = await fetch(`${base}/rechnungen/${rechnungId}/pdf?download=1`)
+  const res = await apiFetch(`${base}/rechnungen/${rechnungId}/pdf?download=1`)
   if (!res.ok) throw new Error(`PDF-Download fehlgeschlagen: ${res.status}`)
   const blob = await res.blob()
   const cd = res.headers.get('Content-Disposition') ?? ''
   const match = cd.match(/filename[*]?=(?:UTF-8''|"?)([^";\r\n]+)/i)
   await _triggerBlobDownload(blob, match?.[1]?.trim() ?? 'rechnung.pdf')
 }
+
+// --- Dokumentverlauf (Issue #596) ---
+export type VerlaufArt =
+  | 'ausgegeben' | 'gedruckt' | 'pdf' | 'mail_gesendet' | 'mail_uebergeben'
+  | 'mahnung_gesendet' | 'mahnung_uebergeben' | 'mahnung_gedruckt'
+export type VerlaufKanal = 'druck' | 'smtp' | 'thunderbird' | 'mailprogramm' | 'unbekannt'
+export type VerlaufEintrag = {
+  id: number
+  zeitpunkt: string
+  art: VerlaufArt
+  kanal: VerlaufKanal
+  kopie: boolean
+  empfaenger: string | null
+  betreff: string | null
+  rechnung_id: number | null
+  mahnung_id: number | null
+  rechnungsnummer?: string | null
+  dokument_typ?: string | null
+  mahnnummer?: string | null
+}
+type VerlaufMeldung = { art: VerlaufArt; kanal: VerlaufKanal; kopie?: boolean; empfaenger?: string; betreff?: string }
+/** Druck/PDF und Übergabe an Thunderbird/Mailprogramm melden (SMTP protokolliert das Backend
+ *  selbst). Fehler werden verschluckt – der Verlauf darf Drucken/Mailen nie blockieren. */
+export async function meldeVerlauf(rechnungId: number, m: VerlaufMeldung): Promise<void> {
+  try {
+    await request(`/verlauf/rechnung/${rechnungId}`, { method: 'POST', body: JSON.stringify(m) })
+  } catch { /* nur Verlauf */ }
+}
+export async function meldeMahnungVerlauf(mahnungId: number, m: VerlaufMeldung): Promise<void> {
+  try {
+    await request(`/verlauf/mahnung/${mahnungId}`, { method: 'POST', body: JSON.stringify(m) })
+  } catch { /* nur Verlauf */ }
+}
+export const getPartnerVerlauf = (art: 'kunde' | 'lieferant', id: number) =>
+  request<VerlaufEintrag[]>(`/verlauf/${art}/${id}`)
 
 // --- Nummernkreise ---
 export type Nummernkreis = {
@@ -1235,7 +1428,7 @@ export async function uploadBeleg(rechnungId: number, datei: File): Promise<Bele
   const base = await getBaseUrl()
   const form = new FormData()
   form.append('datei', datei)
-  const res = await fetch(`${base}/rechnungen/${rechnungId}/beleg`, { method: 'POST', body: form })
+  const res = await apiFetch(`${base}/rechnungen/${rechnungId}/beleg`, { method: 'POST', body: form })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }))
     throw new Error(err.detail ?? 'Beleg-Upload fehlgeschlagen')
@@ -1246,6 +1439,16 @@ export async function uploadBeleg(rechnungId: number, datei: File): Promise<Bele
 export async function getBelegUrl(rechnungId: number): Promise<string> {
   const base = await getBaseUrl()
   return `${base}/rechnungen/${rechnungId}/beleg`
+}
+
+/** Issue #598: lesbare Ansicht einer E-Rechnung (PDF) – pfad z. B. `/rechnungen/12/beleg/ansicht` */
+export async function getEInvoiceAnsichtUrl(pfad: string): Promise<string> {
+  return `${await getBaseUrl()}${pfad}`
+}
+
+/** Issue #598: ist die Datei eine XML-E-Rechnung? (MIME-Typ oder Dateiendung) */
+export function istXmlDatei(mime?: string | null, name?: string | null): boolean {
+  return !!(mime && /xml/i.test(mime)) || !!(name && /\.xml$/i.test(name))
 }
 
 export async function getBelegPdfaUrl(rechnungId: number): Promise<string> {
@@ -1263,7 +1466,7 @@ export async function uploadJournalAnhang(eintragId: number, datei: File): Promi
   const base = await getBaseUrl()
   const form = new FormData()
   form.append('datei', datei)
-  const res = await fetch(`${base}/journal/${eintragId}/anhang`, { method: 'POST', body: form })
+  const res = await apiFetch(`${base}/journal/${eintragId}/anhang`, { method: 'POST', body: form })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }))
     throw new Error(err.detail ?? 'Beleg-Upload fehlgeschlagen')
@@ -1271,9 +1474,19 @@ export async function uploadJournalAnhang(eintragId: number, datei: File): Promi
   return res.json()
 }
 
-export async function getJournalAnhangUrl(eintragId: number): Promise<string> {
+export async function getJournalAnhangUrl(eintragId: number, anhangId?: number): Promise<string> {
   const base = await getBaseUrl()
-  return `${base}/journal/${eintragId}/anhang`
+  return `${base}/journal/${eintragId}/anhang${anhangId ? `?anhang_id=${anhangId}` : ''}`
+}
+
+// Issue #568 Stufe 2: mehrere Belege je Buchung
+export type JournalAnhang = Beleg & { anhang_id: number }
+export const deleteJournalEinzelAnhang = (eintragId: number, anhangId: number) =>
+  request<void>(`/journal/${eintragId}/anhang/${anhangId}`, { method: 'DELETE' })
+/** Alle Belege einer Buchung - fällt auf den einzelnen Beleg zurück (Altbestand). */
+export function journalBelege(e: Pick<JournalEintrag, 'belege_anhaenge' | 'beleg'>): JournalAnhang[] {
+  if (e.belege_anhaenge?.length) return e.belege_anhaenge
+  return e.beleg ? [{ ...e.beleg, anhang_id: 0 }] : []
 }
 
 // Split-Buchungen sind ab Erstellung immutable (kein 5-Minuten-Fenster) - Beleg muss daher
@@ -1282,7 +1495,7 @@ export async function uploadJournalAnhangVorab(datei: File): Promise<Beleg> {
   const base = await getBaseUrl()
   const form = new FormData()
   form.append('datei', datei)
-  const res = await fetch(`${base}/journal/anhang-vorab`, { method: 'POST', body: form })
+  const res = await apiFetch(`${base}/journal/anhang-vorab`, { method: 'POST', body: form })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }))
     throw new Error(err.detail ?? 'Beleg-Upload fehlgeschlagen')
@@ -1332,7 +1545,6 @@ export type AnalyseErgebnis = {
   warnungen: string[]
   positionen_modus?: 'netto' | 'brutto'
   temp_url?: string
-  temp_path?: string
   lieferant_vorschlaege?: LieferantVorschlag[]
 }
 
@@ -1354,7 +1566,7 @@ export async function analysiereRechnung(datei: File): Promise<AnalyseErgebnis> 
   const base = await getBaseUrl()
   const form = new FormData()
   form.append('datei', datei)
-  const res = await fetch(`${base}/rechnungen/analysieren`, { method: 'POST', body: form })
+  const res = await apiFetch(`${base}/rechnungen/analysieren`, { method: 'POST', body: form })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }))
     throw new Error(err.detail ?? 'Analyse fehlgeschlagen')
@@ -1362,18 +1574,22 @@ export async function analysiereRechnung(datei: File): Promise<AnalyseErgebnis> 
   return res.json()
 }
 
-export async function analysiereRechnungPfad(pfad: string): Promise<AnalyseErgebnis> {
-  const base = await getBaseUrl()
-  const res = await fetch(`${base}/rechnungen/analysieren-pfad`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ pfad }),
-  })
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({ detail: res.statusText }))
-    throw new Error(err.detail ?? 'Analyse fehlgeschlagen')
+const _DROP_MIME: Record<string, string> = {
+  pdf: 'application/pdf', xml: 'application/xml', csv: 'text/csv', txt: 'text/plain', zip: 'application/zip',
+}
+
+/** Security-Audit F5: Datei aus einem Drag & Drop in die Desktop-App (tauri://drag-drop liefert
+ *  nur Pfade). Tauri liest sie – nur Pfade aus dem letzten echten Drop –, danach geht sie wie eine
+ *  ausgewählte Datei per Upload ans Backend. Das Backend nimmt selbst keine Dateipfade an. */
+export async function leseGedroppteDatei(pfad: string): Promise<File> {
+  const name = pfad.replace(/\\/g, '/').split('/').pop() || 'datei'
+  const endung = name.split('.').pop()?.toLowerCase() ?? ''
+  try {
+    const daten = await invoke<ArrayBuffer>('lese_gedroppte_datei', { pfad })
+    return new File([daten], name, { type: _DROP_MIME[endung] ?? 'application/octet-stream' })
+  } catch (e) {
+    throw new Error(`„${name}“ konnte nicht gelesen werden: ${e instanceof Error ? e.message : String(e)}`, { cause: e })
   }
-  return res.json()
 }
 
 // --- Rechnungen ---
@@ -1394,6 +1610,7 @@ export type Rechnungsposition = {
   rabatt_prozent?: string
   artikelcode: string | null
   abschlag_rechnung_id?: number | null
+  leistungsdatum?: string | null  // Issue #594
 }
 
 export type RechnungspositionCreate = {
@@ -1407,6 +1624,7 @@ export type RechnungspositionCreate = {
   differenzbesteuerung?: boolean
   rabatt_prozent?: number
   abschlag_rechnung_id?: number
+  leistungsdatum?: string  // Issue #594: Leistungsdatum der Position (JJJJ-MM-TT)
 }
 
 export type RechnungsKettenGlied = {
@@ -1444,6 +1662,8 @@ export type Rechnung = {
   kunde_name: string | null
   kunde_email: string | null
   kunde_zugferd_aktiv: boolean
+  /** Issue #530: öffentlicher Auftraggeber – Original ist die XRechnung-XML */
+  kunde_oeffentlich?: boolean
   lieferant_id: number | null
   lieferant_name: string | null
   lieferant_email: string | null
@@ -1465,6 +1685,8 @@ export type Rechnung = {
   notizen: string | null
   externe_belegnr: string | null
   import_quelle?: string | null
+  altsystem_mahnstufe?: number            // Migration 196: im Altsystem bereits gemahnt bis Stufe
+  altsystem_gemahnt_am?: string | null
   kunden_bestellnummer?: string | null
   bemerkung_erechnung?: string | null
   positionen: Rechnungsposition[]
@@ -1476,10 +1698,14 @@ export type Rechnung = {
   ist_entwurf: boolean
   ausgegeben: boolean
   ausgegeben_am: string | null
+  // Issue #596: Druck-/Versandverlauf
+  verlauf?: VerlaufEintrag[]
+  letzter_versand?: VerlaufEintrag | null
   immutable: boolean
   storniert: boolean
   storno_grund: string | null
   storno_datum: string | null
+  ausfall_datum: string | null  // Forderungsausfall (uneinbringlich), Issue #497
   storno_rechnungsnummer: string | null
   ersatzrechnung_id: number | null
   ersatzrechnung_nr: string | null
@@ -1500,6 +1726,7 @@ export type Rechnung = {
   linked_lieferschein_nr: string | null
   lieferadresse_id: number | null
   lieferadresse_text: string | null
+  empfaenger_adresse_id: number | null  // Issue #495: Standort im Adressfeld
   angebot_status: string | null
   gueltig_bis: string | null
   dokumentenpaket_id: number | null
@@ -1531,6 +1758,11 @@ export type Rechnung = {
   herkunft_auftrag_nr: string | null
   herkunft_proforma_id: number | null
   herkunft_proforma_nr: string | null
+  // Issue #597: Abschlagsrechnung aus Angebot/Auftrag
+  abschlag_zu_dokument_id?: number | null
+  abschlag_zu_dokument_nr?: string | null
+  abschlag_zu_dokument_typ?: string | null
+  abschlaege?: AbschlagKompakt[]
   erstellt_am: string
   aktualisiert_am: string
   rabatt_prozent: string
@@ -1542,6 +1774,7 @@ export type Rechnung = {
   ist_eu_lieferung: boolean
   ist_drittland_leistung: boolean
   ist_ausfuhrlieferung: boolean
+  steuerfrei_4?: boolean  // Issue #492
 }
 
 export type RechnungCreate = {
@@ -1562,7 +1795,7 @@ export type RechnungCreate = {
   partner_ort?: string
   partner_land?: string
   kategorie_id?: number
-  notizen?: string
+  notizen?: string | null
   einleitungstext?: string | null
   schlusstext?: string | null
   externe_belegnr?: string
@@ -1575,10 +1808,12 @@ export type RechnungCreate = {
   gueltig_bis?: string
   dokumentenpaket_id?: number | null
   lieferadresse_id?: number | null
+  empfaenger_adresse_id?: number | null
   ist_reverse_charge?: boolean
   ist_eu_lieferung?: boolean
   ist_drittland_leistung?: boolean
   ist_ausfuhrlieferung?: boolean
+  steuerfrei_4?: boolean  // Issue #492
   positionen: RechnungspositionCreate[]
   rabatt_prozent?: number
   rabatt_betrag?: number
@@ -1609,7 +1844,7 @@ export type ZahlungSplitPosition = {
 export type BarZahlungCreate = {
   betrag?: string
   datum: string
-  zahlungsart: 'Bar' | 'Karte' | 'PayPal' | 'Bank' | 'Keine'
+  zahlungsart: 'Bar' | 'Karte' | 'PayPal' | 'Bank' | 'Keine' | 'Privat'  // Privat: Issue #470
   beschreibung?: string
   kategorie_id?: number
   split?: ZahlungSplitPosition[]
@@ -1665,6 +1900,22 @@ export const auftragErstellen = (data: RechnungCreate) =>
 
 export const auftragAusAngebot = (angebotId: number) =>
   request<Rechnung>(`/rechnungen/${angebotId}/auftrag-aus-angebot`, { method: 'POST' })
+
+export interface AbschlagKompakt {
+  id: number
+  rechnungsnummer: string | null
+  datum: string
+  brutto_gesamt: string
+  bezahlt_betrag: string
+  zahlungsstatus: string | null
+  ist_entwurf: boolean
+  storniert: boolean
+  verrechnet_in_rechnung_id: number | null
+}
+
+/** Issue #597: Abschlagsrechnung (Entwurf) über Prozent oder Bruttobetrag eines Angebots/Auftrags */
+export const abschlagAusDokument = (dokId: number, daten: { prozent?: number; betrag?: number }) =>
+  request<Rechnung>(`/rechnungen/${dokId}/abschlag-aus-dokument`, { method: 'POST', body: JSON.stringify(daten) })
 
 export const rechnungAusAuftrag = (auftragId: number) =>
   request<Rechnung>(`/rechnungen/${auftragId}/rechnung-aus-auftrag`, { method: 'POST' })
@@ -1763,6 +2014,10 @@ export const uploadPaketDatei = (paketId: number, datei: File, bezeichnung?: str
 export const updatePaketDatei = (paketId: number, eintragId: number, data: { bezeichnung?: string; sort_order?: number }) =>
   request<DokumentenPaket>(`/dokumentenpakete/${paketId}/dateien/${eintragId}`, { method: 'PUT', body: JSON.stringify(data) })
 
+/** Reihenfolge der Dokumente im Paket speichern (vollständige ID-Liste, Issue #524). */
+export const updatePaketReihenfolge = (paketId: number, eintragIds: number[]) =>
+  request<DokumentenPaket>(`/dokumentenpakete/${paketId}/reihenfolge`, { method: 'PUT', body: JSON.stringify({ eintrag_ids: eintragIds }) })
+
 export const deletePaketDatei = (paketId: number, eintragId: number) =>
   request<DokumentenPaket>(`/dokumentenpakete/${paketId}/dateien/${eintragId}`, { method: 'DELETE' })
 
@@ -1809,6 +2064,7 @@ export type RechnungVorschauRequest = {
   ist_eu_lieferung?: boolean
   ist_drittland_leistung?: boolean
   ist_ausfuhrlieferung?: boolean
+  steuerfrei_4?: boolean  // Issue #492
 }
 export type RechnungVorschauPosition = {
   ust_satz: string
@@ -1866,6 +2122,9 @@ export const gutschriftVerrechnen = (gutschriftId: number, rechnungId: number) =
 
 export const ersatzrechnungErstellen = (id: number) =>
   request<Rechnung>(`/rechnungen/${id}/ersatzrechnung`, { method: 'POST' })
+// Issue #560: neue Rechnung (Entwurf) nach dem Muster einer bestehenden
+export const rechnungDuplizieren = (id: number, mitPositionen: boolean) =>
+  request<Rechnung>(`/rechnungen/${id}/duplizieren?mit_positionen=${mitPositionen}`, { method: 'POST' })
 
 export const finalisiereRechnung = (id: number, datumHeute = false) =>
   request<Rechnung>(`/rechnungen/${id}/finalisieren${datumHeute ? '?datum_heute=true' : ''}`, { method: 'POST' })
@@ -1879,7 +2138,7 @@ export const setzeRechnungExternErstellt = (id: number, extern_erstellt: boolean
 
 export async function getRechnungPdf(id: number): Promise<Blob> {
   const base = await getBaseUrl()
-  const res = await fetch(`${base}/rechnungen/${id}/pdf`)
+  const res = await apiFetch(`${base}/rechnungen/${id}/pdf`)
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }))
     throw new Error(err.detail ?? 'PDF-Export fehlgeschlagen')
@@ -1889,12 +2148,28 @@ export async function getRechnungPdf(id: number): Promise<Blob> {
 
 export async function getRechnungZugferd(id: number): Promise<Blob> {
   const base = await getBaseUrl()
-  const res = await fetch(`${base}/rechnungen/${id}/zugferd`)
+  const res = await apiFetch(`${base}/rechnungen/${id}/zugferd`)
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }))
     throw new Error(err.detail ?? 'ZUGFeRD-Export fehlgeschlagen')
   }
   return res.blob()
+}
+
+/** Issue #530: URL der XRechnung-XML (öffentliche Auftraggeber) – auch für Thunderbird-Anhänge. */
+export async function getXRechnungUrl(id: number): Promise<string> {
+  return `${await getBaseUrl()}/rechnungen/${id}/xrechnung`
+}
+
+/** XRechnung-XML speichern (Speichern-Dialog); Backend-Meldung (z. B. fehlende Pflichtangabe) als Fehlertext. */
+export async function speichereXRechnung(id: number, rechnungsnummer: string | null): Promise<void> {
+  const res = await apiFetch(await getXRechnungUrl(id))
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }))
+    throw new Error(err.detail ?? 'XRechnung konnte nicht erzeugt werden')
+  }
+  const nr = (rechnungsnummer ?? String(id)).replace(/[/ ]/g, '_')
+  await speichereBlob(await res.blob(), `XRechnung_${nr}.xml`)
 }
 
 // --- Artikelstamm ---
@@ -1941,6 +2216,7 @@ export type Artikel = {
 export type ArtikelSuche = {
   id: number
   artikelnummer: string
+  artikelcode?: string | null  // Issue #562: eigene Artikelnummer
   typ: ArtikelTyp
   bezeichnung: string
   einheit: string
@@ -2138,6 +2414,7 @@ export type UStVAErgebnis = {
   kz_87: string  // 0 % (manuell)
   // B – steuerfreie Umsätze mit Vorsteuerabzug
   kz_41: string; kz_43: string
+  kz_48?: string  // Issue #492: steuerfreie Umsätze ohne Vorsteuerabzug
   // Nicht im Inland steuerbare Umsätze
   kz_21: string; kz_45: string
   // C – ig. Erwerb
@@ -2190,7 +2467,7 @@ export const downloadUstvaXml = (zeitraum: string): Promise<string> =>
   _downloadElsterDatei(`/ustva/xml?zeitraum=${encodeURIComponent(zeitraum)}`, `UStVA_${zeitraum}_ELSTER.xml`)
 
 export type UStVAPosten = {
-  quelle: 'journal' | 'vorsteuer_anspruch'
+  quelle: 'journal' | 'vorsteuer_anspruch' | 'rechnung'
   quelle_id: number
   datum: string
   referenz: string | null
@@ -2301,6 +2578,14 @@ export type EUERZeileAuswahl = {
 // Issue #470: gültige EÜR-Zeilen (Basis Vordruck 2025) für die Kategorie-Auswahl
 export const getEUERZeilen = () => request<EUERZeileAuswahl[]>('/euer/zeilen')
 
+export type SteuerfreieTaetigkeit = {
+  paragraf: SteuerfreiParagraf
+  taetigkeit: string
+  einnahmen: string
+  steuerfrei: string
+  freibetrag: string
+}
+
 export type EUERErgebnis = {
   jahr: number
   zeilen: EUERZeile[]
@@ -2309,8 +2594,14 @@ export type EUERErgebnis = {
   summe_einnahmen: string
   summe_ausgaben: string
   gewinn_verlust: string
+  // Issue #567: Überschuss vor dem Abzug steuerfreier Einnahmen § 3 Nr. 26/26a (Zeile 78, 2026: 79)
+  ueberschuss: string
+  abzug_steuerfrei: string
+  zeile_steuerfrei: number
+  steuerfrei_taetigkeiten: SteuerfreieTaetigkeit[]
   anlage_zugaenge: string
   aveur_afa: string
+  offene_anschaffungen?: OffeneAnschaffung[]  // Issue #607
   ist_kleinunternehmer: boolean
   // Issue #470: Zeilennummern im Vordruck des Wirtschaftsjahres (2026: Ausgaben +1)
   zeile_summe_einnahmen: number
@@ -2383,6 +2674,15 @@ export type AnlageSErgebnis = {
   gewinn_verlust: string
   kfz_hinweise: AnlageSKfzHinweis[]
   taetigkeitsart: string
+  // Issue #567: Zeile 57/58 – Einnahmen aus nebenberuflicher Tätigkeit
+  nebentaetigkeiten: AnlageSNebentaetigkeit[]
+}
+
+export type AnlageSNebentaetigkeit = {
+  zeile: number
+  taetigkeit: string
+  einnahmen: string
+  steuerfrei: string
 }
 
 export const berechneAnlageS = (jahr: number) =>
@@ -2435,16 +2735,19 @@ export type MailSendenRequest = {
   rechnung_id?: number
   dokumentenpaket_id?: number
   mahnung_id?: number
+  dsgvo_kunde_id?: number
+  dsgvo_lieferant_id?: number
 }
 
+// hinweis: Mail gesendet, aber Kopie im Ordner „Gesendet“ (IMAP) fehlgeschlagen (Issue #596)
 export const sendeMailMitAnhang = (data: MailSendenRequest) =>
-  request<{ ok: boolean }>('/mail/senden', {
+  request<{ ok: boolean; hinweis?: string | null }>('/mail/senden', {
     method: 'POST',
     body: JSON.stringify(data),
   })
 
 export const sendeTestMail = (an: string) =>
-  request<{ ok: boolean }>('/mail/test', {
+  request<{ ok: boolean; hinweis?: string | null }>('/mail/test', {
     method: 'POST',
     body: JSON.stringify({ an }),
   })
@@ -2491,7 +2794,7 @@ export const postfachVerwerfen = (id: number) =>
 /** Datei eines Postfach-Eintrags als File holen - für den unveränderten Einzelimport. */
 export async function ladePostfachDatei(e: PostfachEintrag): Promise<File> {
   const base = await getApiBase()
-  const res = await fetch(`${base}${postfachDateiPfad(e.id)}`)
+  const res = await apiFetch(`${base}${postfachDateiPfad(e.id)}`)
   if (!res.ok) throw new Error('Datei aus dem Postfach-Eingang konnte nicht geladen werden.')
   return new File([await res.blob()], e.original_name, { type: e.mime_type })
 }
@@ -2521,7 +2824,7 @@ export type EntwurfErgebnis = {
   vorlage_id: number
   vorlage_bezeichnung: string
   rechnung_id: number
-  rechnungsnummer: string
+  rechnungsnummer: string | null  // Issue #465: Entwurf ohne Nummer
   preisaenderungen: Preisaenderung[]
 }
 
@@ -2598,6 +2901,10 @@ export type Buchungsvorlage = {
   kategorie_name: string | null
   konto_id: number | null
   konto_name: string | null
+  // Issue #566: Zahlungsart der Buchung und Kunde bei Einnahme-Vorlagen
+  zahlungsart: 'Bank' | 'Bar' | 'Karte' | 'PayPal'
+  kunde_id: number | null
+  kunde_name: string | null
   betrag: string
   ist_brutto: boolean
   ust_satz: string
@@ -2615,7 +2922,7 @@ export type Buchungsvorlage = {
 }
 
 export type BuchungsvorlageCreate = Omit<Buchungsvorlage,
-  'id' | 'lieferant_name' | 'kategorie_name' | 'konto_name' |
+  'id' | 'lieferant_name' | 'kategorie_name' | 'konto_name' | 'kunde_name' |
   'beleg_id' | 'beleg_name' | 'letzte_buchung' | 'erstellte_buchungen' | 'erstellt_am'>
 
 export const getBuchungsvorlagen = () =>
@@ -2630,8 +2937,8 @@ export const updateBuchungsvorlage = (id: number, data: Partial<BuchungsvorlageC
   request<Buchungsvorlage>(`/buchungsvorlagen/${id}`, { method: 'PUT', body: JSON.stringify(data) })
 export const deleteBuchungsvorlage = (id: number) =>
   request<void>(`/buchungsvorlagen/${id}`, { method: 'DELETE' })
-export const buchungAusfuehren = (id: number, belegId?: number) =>
-  request<unknown>(`/buchungsvorlagen/${id}/buchen`, { method: 'POST', body: JSON.stringify({ beleg_id: belegId ?? null }) })
+export const buchungAusfuehren = (id: number, belegIds: number[] = []) =>
+  request<JournalEintrag>(`/buchungsvorlagen/${id}/buchen`, { method: 'POST', body: JSON.stringify({ beleg_ids: belegIds }) })
 export const uploadBuchungsvorlageBeleg = (id: number, datei: File) => {
   const form = new FormData()
   form.append('datei', datei)
@@ -2653,16 +2960,41 @@ export type Anlagegut = {
   kaufpreis_netto: string
   nutzungsdauer_jahre: number
   afa_methode: string
+  afa_sofort?: boolean  // Issue #578: voller Abzug im Anschaffungsjahr (EDV, ND 1)
   kennzeichen: string | null
   privat_anteil_prozent: string
   verkauft_am: string | null
   notizen: string | null
   aktiv: boolean
+  journal_id?: number | null  // Issue #607: Buchung, aus der das Gut eingetragen wurde
   erstellt_am: string
   aktualisiert_am: string
 }
 
 export type AnlagegutCreate = Omit<Anlagegut, 'id' | 'erstellt_am' | 'aktualisiert_am'>
+
+/** Issue #607: Buchung auf einer Anlage-Kategorie ohne Eintrag im Anlagenverzeichnis */
+export type OffeneAnschaffung = {
+  journal_id: number
+  datum: string
+  belegnr: string
+  beschreibung: string
+  kategorie: string | null
+  betrag: number
+}
+
+export type AnlagegutVorschlag = {
+  bezeichnung: string
+  typ: AnlagegutTyp
+  kaufdatum: string
+  kaufpreis_netto: string
+  nutzungsdauer_jahre: number
+  afa_sofort: boolean
+  journal_id: number
+}
+
+export const getAnlagegutVorschlag = (journalId: number) =>
+  request<AnlagegutVorschlag>(`/anlageverzeichnis/vorschlag/${journalId}`)
 
 export type AfaPlanZeile = {
   jahr: number
@@ -2898,6 +3230,8 @@ export type BankVorschauResponse = {
   encoding: string
   konto_iban: string | null
   erkanntes_konto_id: number | null
+  erkannte_email: string | null
+  email_konto_ids: number[]
   transaktionen: BankTransaktionVorschau[]
 }
 
@@ -2941,10 +3275,13 @@ export type BankTransaktion = {
   forderung_id?: number | null
   dedupe_hash?: string | null
   rechnung_info?: RechnungKurzinfo | null
+  hinweis?: string | null  // Issue #497, nur in der Antwort aufs Buchen
 }
 
 export type BankAbgleichVorschlag = {
   rechnung_id: number
+  typ: 'eingang' | 'ausgang'
+  dokument_typ: string
   rechnungsnummer: string
   externe_belegnr?: string | null
   partner: string
@@ -2976,25 +3313,7 @@ export async function vorschauBankImport(
   form.append('datei', datei)
   if (kontoId != null) form.append('konto_id', String(kontoId))
   if (templateId) form.append('template_id', templateId)
-  const res = await fetch(`${base}/bank-import/vorschau`, { method: 'POST', body: form })
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}))
-    throw new Error(err.detail ?? `Fehler ${res.status}`)
-  }
-  return res.json()
-}
-
-export async function vorschauBankImportPfad(
-  pfad: string,
-  kontoId?: number,
-  templateId?: string,
-): Promise<BankVorschauResponse> {
-  const base = await getBaseUrl()
-  const res = await fetch(`${base}/bank-import/vorschau-pfad`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ pfad, konto_id: kontoId ?? null, template_id: templateId ?? null }),
-  })
+  const res = await apiFetch(`${base}/bank-import/vorschau`, { method: 'POST', body: form })
   if (!res.ok) {
     const err = await res.json().catch(() => ({}))
     throw new Error(err.detail ?? `Fehler ${res.status}`)
@@ -3035,6 +3354,7 @@ export type AutoBuchenResult = {
   offen: number
   forderungen: number
   fehler: number
+  hinweis?: string | null  // Issue #497
 }
 
 export const autoBuchen = (kontoId: number, importId?: number) =>
@@ -3060,14 +3380,36 @@ export const loescheUngebuchte = (kontoId: number) =>
 export const abgleichTransaktion = (txId: number) =>
   request<BankAbgleichVorschlag[]>(`/bank-import/transaktion/${txId}/abgleich`)
 
+// Umbuchung zwischen eigenen Konten (Geldtransit)
+export type UmbuchungGegenstueck = {
+  tx_id: number
+  konto_id: number
+  konto_name: string
+  datum: string
+  betrag: string
+  partner_name?: string | null
+  verwendungszweck?: string | null
+}
+export const getUmbuchungVorschlag = (txId: number) =>
+  request<{ gegenstuecke: UmbuchungGegenstueck[]; kassenstand: string }>(`/bank-import/transaktion/${txId}/umbuchung`)
+export const bucheUmbuchung = (txId: number, gegenseite: 'transaktion' | 'kasse' | 'keine', gegenTxId?: number) =>
+  request<BankTransaktion[]>(`/bank-import/transaktion/${txId}/umbuchung`, {
+    method: 'POST', body: JSON.stringify({ gegenseite, gegen_tx_id: gegenTxId ?? null }),
+  })
+
 export const bucheTransaktion = (
   txId: number,
   rechnungId: number | null = null,
   betragZuBuchen?: number,
+  restPrivat = false,
+  kategorieId?: number,
 ) =>
   request<BankTransaktion>(`/bank-import/transaktion/${txId}/buchen`, {
     method: 'POST',
-    body: JSON.stringify({ rechnung_id: rechnungId, betrag_zu_buchen: betragZuBuchen ?? null }),
+    body: JSON.stringify({
+      rechnung_id: rechnungId, betrag_zu_buchen: betragZuBuchen ?? null, rest_privat: restPrivat,
+      kategorie_id: kategorieId ?? null,
+    }),
   })
 
 export const verknuepfeBankTransaktionMitJournal = (txId: number, journalId: number) =>
@@ -3171,10 +3513,36 @@ export type CockpitDaten = {
   monatsbalken: CockpitMonatsbalken[]
   ausgaben_kategorien: CockpitKategorie[]
   einnahmen_nach_ust: CockpitUStSatz[]
+  offene_anschaffungen?: OffeneAnschaffung[]  // Issue #607
 }
 
-export const getCockpit = (zeitraum: 'monat' | 'quartal' | 'jahr', wert: string) =>
+export const getCockpit =(zeitraum: 'monat' | 'quartal' | 'jahr', wert: string) =>
   request<CockpitDaten>(`/cockpit?zeitraum=${zeitraum}&wert=${encodeURIComponent(wert)}`)
+
+// Issue #603: Überleitung Dashboard-Kacheln (brutto) → Cockpit (netto, EÜR-relevant)
+export interface UeberleitungZeile {
+  kategorie_id: number | null
+  kategorie: string
+  kontenart: string | null
+  euer_zeile: number | null
+  anzahl: number
+  brutto: number
+  cockpit_einnahmen: number
+  cockpit_ausgaben: number
+  grund: string
+}
+
+export interface UeberleitungDaten {
+  von: string
+  bis: string
+  eingaenge: UeberleitungZeile[]
+  ausgaenge: UeberleitungZeile[]
+  nicht_in_kacheln: UeberleitungZeile[]
+  summen: { kachel_eingaenge: number; kachel_ausgaenge: number; cockpit_einnahmen: number; cockpit_ausgaben: number }
+}
+
+export const getCockpitUeberleitung = (von: string, bis: string) =>
+  request<UeberleitungDaten>(`/cockpit/ueberleitung?von=${von}&bis=${bis}`)
 
 // ---------------------------------------------------------------------------
 // Datenübernahme / CSV-Import
@@ -3221,7 +3589,7 @@ export type ImportZeileAktion = {
 
 export async function getMusterCsv(typ: string): Promise<Blob> {
   const base = await getBaseUrl()
-  const res = await fetch(`${base}/datenmigration/muster-csv/${typ}`)
+  const res = await apiFetch(`${base}/datenmigration/muster-csv/${typ}`)
   if (!res.ok) throw new Error(await res.text())
   return res.blob()
 }
@@ -3302,7 +3670,7 @@ export type RechnungenImportErgebnis = {
 
 export async function getRechnungenImportMuster(typ: 'rechnungen' | 'belege'): Promise<Blob> {
   const base = await getBaseUrl()
-  const res = await fetch(`${base}/rechnungen-import/muster-csv/${typ}`)
+  const res = await apiFetch(`${base}/rechnungen-import/muster-csv/${typ}`)
   if (!res.ok) throw new Error(await res.text())
   return res.blob()
 }
@@ -3449,6 +3817,12 @@ export type MahnwesenKundeUebersicht = {
 
 export const getMahnwesenEinstellungen = () =>
   request<MahnwesenEinstellungen>('/mahnwesen/einstellungen')
+// Importierte Rechnung: im Altsystem bereits verschickte Mahnstufe (0 = keine) und deren Datum
+export const setzeAltsystemMahnstufe = (rechnungId: number, stufe: number, datum: string | null) =>
+  request<{ altsystem_mahnstufe: number; altsystem_gemahnt_am: string | null; mahnstufe_aktuell: number }>(
+    `/mahnwesen/rechnungen/${rechnungId}/altsystem`,
+    { method: 'PUT', body: JSON.stringify({ stufe, datum }) },
+  )
 export const updateMahnwesenEinstellungen = (data: MahnwesenEinstellungenUpdate) =>
   request<MahnwesenEinstellungen>('/mahnwesen/einstellungen', { method: 'PUT', body: JSON.stringify(data) })
 export const createMahnstufe = (data: MahnstufeCreate) =>
@@ -3509,7 +3883,7 @@ export const getMahnungPdfUrl = async (mahnungId: number, nurAnsehen = false, ma
 /** Lädt das Inkasso-Paket (ZIP: Deckblatt, Kontokorrent, Rechnungs-/Mahnungs-PDFs) eines Kunden herunter. */
 export async function downloadInkassoPaket(kundeId: number): Promise<void> {
   const base = await getBaseUrl()
-  const res = await fetch(`${base}/mahnwesen/kunden/${kundeId}/inkasso-paket`)
+  const res = await apiFetch(`${base}/mahnwesen/kunden/${kundeId}/inkasso-paket`)
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }))
     throw new Error(String(err.detail ?? 'Inkasso-Paket fehlgeschlagen'))
@@ -3522,9 +3896,23 @@ export async function downloadInkassoPaket(kundeId: number): Promise<void> {
 
 /** Lädt eine Mahnungs-PDF als Datei herunter (kein Viewer) - Mail-Fallback ohne SMTP,
  *  analog downloadPdfForMail(). Zählt wie Drucken/SMTP-Versand als "verlässt das Haus". */
+// Issue #582: Zusatzanhänge der Mahnstufe (Rechnungen, bisherige Mahnungen, Kontokorrent)
+// für Thunderbird bzw. das Mailprogramm - bisher nur beim SMTP-Versand
+export const getMahnungZusatzanhaenge = (mahnungId: number) =>
+  request<{ index: number; dateiname: string }[]>(`/mahnwesen/${mahnungId}/zusatzanhaenge`)
+export async function getMahnungZusatzanhangUrl(mahnungId: number, index: number): Promise<string> {
+  const base = await getBaseUrl()
+  return `${base}/mahnwesen/${mahnungId}/zusatzanhaenge/${index}`
+}
+export async function downloadMahnungZusatzanhang(mahnungId: number, index: number, dateiname: string): Promise<void> {
+  const res = await apiFetch(await getMahnungZusatzanhangUrl(mahnungId, index))
+  if (!res.ok) throw new Error(`Anhang-Download fehlgeschlagen: ${res.status}`)
+  await _triggerBlobDownload(await res.blob(), dateiname)
+}
+
 export async function downloadMahnungPdfForMail(mahnungId: number): Promise<void> {
   const base = await getBaseUrl()
-  const res = await fetch(`${base}/mahnwesen/${mahnungId}/pdf?download=true`)
+  const res = await apiFetch(`${base}/mahnwesen/${mahnungId}/pdf?download=true`)
   if (!res.ok) throw new Error(`PDF-Download fehlgeschlagen: ${res.status}`)
   const blob = await res.blob()
   const cd = res.headers.get('Content-Disposition') ?? ''

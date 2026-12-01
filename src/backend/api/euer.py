@@ -92,13 +92,33 @@ EUR_ZEILEN_META: dict[int, tuple[str, str]] = {
 # (12–23) bleiben gleich. Ein künftiger Vordruck braucht hier nur eine weitere Stufe - die
 # Kategorien selbst behalten ihre Basisnummer (keine Datenmigration je Formularjahr).
 def formular_zeile(basis: int, jahr: int) -> int:
-    """Basis-Zeile (Vordruck 2025) → Zeilennummer im Vordruck des Wirtschaftsjahres."""
+    """Basis-Zeile (Vordruck 2025) → Zeilennummer im Vordruck des Wirtschaftsjahres.
+    Issue #567: auch die Gewinnermittlung rückt 2026 um eins (Zeilen 76–97 → 77–98, z. B.
+    steuerfreie Einnahmen § 3 Nr. 26: 78 → 79, Vordruck BMF vom 01.09.2026)."""
     if jahr >= 2026:
         if basis == 27:
             return 29
-        if 29 <= basis <= 75 or basis >= 100:
+        if basis >= 29:
             return basis + 1
     return basis
+
+
+# Issue #567: steuerfreie Einnahmen nach § 3 Nr. 26/26a EStG, die in den Betriebseinnahmen
+# enthalten sind - Abzug in der Gewinnermittlung (Basis-Zeile 78, Vordruck 2025).
+ZEILE_STEUERFREI_3_26 = 78
+STEUERFREI_BEZEICHNUNG = {
+    "3_26": "Übungsleiterfreibetrag (§ 3 Nr. 26 EStG)",
+    "3_26a": "Ehrenamtspauschale (§ 3 Nr. 26a EStG)",
+}
+
+
+def freibetrag_3(paragraf: str, jahr: int) -> Decimal:
+    """Höchstbetrag je Person und Kalenderjahr (ab 2026 angehoben, Steueränderungsgesetz 2025)."""
+    if paragraf == "3_26":
+        return Decimal("3300") if jahr >= 2026 else Decimal("3000")
+    if paragraf == "3_26a":
+        return Decimal("960") if jahr >= 2026 else Decimal("840")
+    return Decimal("0")
 
 
 ZEILE_SUMME_EINNAHMEN = 23   # Basis
@@ -168,12 +188,48 @@ def _zeile_13_beitrag(e: Journaleintrag, ku: Optional[bool], haupt_zeile: Option
     """Issue #480: Zeile 13 (Kz 119) - nachrichtlicher Davon-Betrag aus Zeile 12: nicht
     steuerbare Einnahmen eines Kleinunternehmers. Erkannt an der Kategorie, die regulär in
     Zeile 16 steht (Mahngebühren, Verzugszinsen, Sonstige Einnahmen, Zuschüsse, 0 %).
-    Steuerfreie Umsätze nach § 4 Nr. 14 (Heilberufe) brauchen eine Angabe in den Stammdaten
-    und sind hier noch nicht erfasst."""
+    Steuerfreie Umsätze nach § 4 UStG (Heilberufe, Unterricht) laufen seit Issue #492 über
+    Rechnungen mit dem Kennzeichen steuerfrei_4 auf „Betriebseinnahmen (0%)“ und damit ebenfalls hier."""
     kat = e.kategorie
     if ku is True and haupt_zeile == _ZEILE_KLEINUNTERNEHMER and kat and kat.euer_zeile == _ZEILE_STEUERFREI:
+        # Issue #549: Vor v0.7.6 (#480) buchten Zahlungen auf Kleinunternehmer-Rechnungen
+        # automatisch auf „Betriebseinnahmen (0%)“ - das sind normale Kleinunternehmer-Umsätze,
+        # keine nicht steuerbaren. Bei Rechnungszahlungen entscheidet deshalb das § 4-Kennzeichen
+        # der Rechnung; Buchungen ohne Rechnung bleiben bei der Kategorie-Regel.
+        if kat.name == "Betriebseinnahmen (0%)" and e.rechnung is not None and not e.rechnung.steuerfrei_4:
+            return ZERO
         return haupt_beitrag
     return ZERO
+
+
+ZEILE_EINLAGEN = 107  # Basis (Vordruck 2026: 108, formular_zeile)
+
+
+def _privat_bezahlt_beitrag(e: Journaleintrag) -> Decimal:
+    """Issue #470: aus privaten Mitteln bezahlte Betriebsausgabe = Einlage (Hinweiszeile 107).
+    Ausgabe +brutto, Storno-Gegenbuchung (art=Einnahme) -brutto. Betriebsausgabe und Vorsteuer
+    bleiben unverändert in ihren eigenen Zeilen."""
+    if e.zahlungsart != "Privat":
+        return ZERO
+    betrag = e.brutto_betrag or ZERO
+    return betrag if e.art == "Ausgabe" else -betrag
+
+
+def _anlage_zugang_beitrag(e: Journaleintrag) -> Decimal:
+    """Issue #578: Anschaffungskosten einer Anlage-Buchung für den AVEÜR-Hinweis - netto plus
+    nicht abgezogene Vorsteuer (gleiche Basis wie Abschnitt B in _euer_haupt_beitrag), nicht
+    brutto: die abziehbare Vorsteuer steht in Zeile 57 und gehört nicht zu den
+    Anschaffungskosten. Kauf (Ausgabe) +, Storno-Gegenbuchung (art=Einnahme) − (Issue #439)."""
+    if e.art == "Ausgabe":
+        vz = Decimal("1")
+        vorsteuer_abgezogen = e.vorsteuer_betrag or ZERO
+    else:
+        vz = Decimal("-1")
+        vorsteuer_abgezogen = -(e.vorsteuer_betrag or ZERO)
+    basis = (e.netto_betrag or ZERO) + ((e.ust_betrag or ZERO) - vorsteuer_abgezogen)
+    if e.ust_sonderfall:
+        basis = e.netto_betrag or ZERO
+    return vz * basis
 
 
 def _euer_haupt_beitrag(e: Journaleintrag, ku: Optional[bool] = None) -> tuple[Optional[int], Decimal]:
@@ -300,6 +356,37 @@ def _euer_ust_beitraege(e: Journaleintrag) -> list[tuple[int, str, Decimal]]:
     return beitraege
 
 
+def kleinunternehmer_gesamtumsatz(jahr: int, db: Session) -> Decimal:
+    """Issue #491: Gesamtumsatz nach § 19 Abs. 2 UStG eines Kalenderjahres für die
+    Kleinunternehmergrenze - aus derselben Zuordnung je Buchung wie die EÜR.
+
+    - immer Kalenderjahr: die Grenze gilt je Kalenderjahr, auch bei abweichendem Wirtschaftsjahr
+    - nach vereinnahmten Entgelten (Journal = Zahlungsdatum), netto
+    - Kleinunternehmer-Buchungen: Zeile 12 abzüglich Zeile 13 - Zeile 13 enthält nicht steuerbare
+      Einnahmen (Mahngebühren, Zuschüsse …) und steuerfreie Umsätze nach § 4 (Issue #492), die
+      nicht zum Gesamtumsatz zählen
+    - regelbesteuerte Buchungen (Wechsel im Jahr): Zeile 15 (steuerpflichtige Umsätze)
+    - Anlagevermögen bleibt unberücksichtigt (§ 19 Abs. 2 Satz 2 UStG)"""
+    from datetime import date as _date
+    unt = db.query(Unternehmen).first()
+    eintraege = (
+        db.query(Journaleintrag)
+        .filter(Journaleintrag.datum >= _date(jahr, 1, 1), Journaleintrag.datum <= _date(jahr, 12, 31))
+        .all()
+    )
+    ku_status = _ku_status_je_buchung(eintraege, db, unt)
+    summe = ZERO
+    for e in eintraege:
+        kat: Optional[Kategorie] = e.kategorie
+        if kat is None or kat.kontenart == "Anlage":
+            continue
+        zeile, beitrag = _euer_haupt_beitrag(e, ku_status[e.id])
+        if zeile in (_ZEILE_KLEINUNTERNEHMER, 15):
+            summe += beitrag
+        summe -= _zeile_13_beitrag(e, ku_status[e.id], zeile, beitrag)
+    return summe.quantize(Decimal("0.01"), ROUND_HALF_UP)
+
+
 def _berechne_euer(jahr: int, db: Session) -> dict:
     unt = db.query(Unternehmen).first()
     von, bis = wirtschaftsjahr_zeitraum(unt, jahr) if unt else (
@@ -317,10 +404,15 @@ def _berechne_euer(jahr: int, db: Session) -> dict:
     # Issue #470: Kategorien mit einer Zeile, die RechnungsFee nicht kennt - ihr Betrag fließt in
     # keine Summe ein und muss in der Auswertung deutlich gemeldet werden
     unbekannte_zeilen: dict[int, set[str]] = {}
+    # Issue #567: Einnahmen auf Kategorien mit Steuerbefreiung nach § 3 Nr. 26/26a EStG
+    steuerfrei_einnahmen: dict[tuple[str, str], Decimal] = {}
     ku_status = _ku_status_je_buchung(eintraege, db, unt)
 
     for e in eintraege:
         kat: Optional[Kategorie] = e.kategorie
+        einlage = _privat_bezahlt_beitrag(e)
+        if einlage:
+            zeilen[ZEILE_EINLAGEN] = zeilen.get(ZEILE_EINLAGEN, ZERO) + einlage
         euer_zeile = kat.euer_zeile if kat else None
         if euer_zeile is not None and euer_zeile not in EUR_ZEILEN_META and kat.kontenart != "Anlage":
             unbekannte_zeilen.setdefault(euer_zeile, set()).add(kat.name)
@@ -330,13 +422,19 @@ def _berechne_euer(jahr: int, db: Session) -> dict:
         # mit positivem Betrag und wurde bisher mitaddiert statt abgezogen (jeder Storno erhöhte
         # die Summe). Stornovariante mit gleicher art und negiertem Betrag hebt sich ebenso auf.
         if kat and kat.kontenart == "Anlage":
-            vz = Decimal("1") if e.art == "Ausgabe" else Decimal("-1")
-            anlage_summe += vz * (e.brutto_betrag or ZERO)
+            anlage_summe += _anlage_zugang_beitrag(e)
+            # Issue #578: die Vorsteuer aus dem Anlagekauf ist trotzdem abziehbar (Zeile 57) -
+            # bisher fiel sie mit dem continue still aus der EÜR
+            for ust_zeile, _ust_name, ust_beitrag in _euer_ust_beitraege(e):
+                zeilen[ust_zeile] = zeilen.get(ust_zeile, ZERO) + ust_beitrag
             continue
 
         haupt_zeile, haupt_beitrag = _euer_haupt_beitrag(e, ku_status[e.id])
         if haupt_zeile is not None:
             zeilen[haupt_zeile] = zeilen.get(haupt_zeile, ZERO) + haupt_beitrag
+            if kat and kat.steuerfrei_paragraf and haupt_zeile in EINNAHMEN_ZEILEN:
+                schluessel = (kat.steuerfrei_paragraf, kat.name)
+                steuerfrei_einnahmen[schluessel] = steuerfrei_einnahmen.get(schluessel, ZERO) + haupt_beitrag
         davon_13 = _zeile_13_beitrag(e, ku_status[e.id], haupt_zeile, haupt_beitrag)
         if davon_13:
             zeilen[13] = zeilen.get(13, ZERO) + davon_13
@@ -352,7 +450,7 @@ def _berechne_euer(jahr: int, db: Session) -> dict:
     # großer, eigenständiger Eingriff in eine steuerlich sensible Kernberechnung. Bei
     # abweichendem Wirtschaftsjahr bleibt die AfA-Zuordnung zu "Jahr X" deshalb vorerst
     # kalenderjahrbasiert (Issue #404, bewusste Scope-Entscheidung).
-    from api.anlageverzeichnis import _afa_fuer_jahr
+    from api.anlageverzeichnis import _afa_fuer_jahr, offene_anschaffungen as _offene_anschaffungen
     gueter = db.query(Anlagegut).filter(Anlagegut.aktiv == True).all()
     aveur_afa = sum((_afa_fuer_jahr(g, jahr) for g in gueter), ZERO)
     if aveur_afa:
@@ -364,16 +462,42 @@ def _berechne_euer(jahr: int, db: Session) -> dict:
 
     summe_einnahmen = sum(zeilen.get(z, ZERO) for z in EINNAHMEN_ZEILEN)
     summe_ausgaben  = sum(zeilen.get(z, ZERO) for z in AUSGABEN_ZEILEN)
-    gewinn_verlust  = (summe_einnahmen - summe_ausgaben).quantize(q, ROUND_HALF_UP)
+    ueberschuss     = (summe_einnahmen - summe_ausgaben).quantize(q, ROUND_HALF_UP)
+
+    # Issue #567: steuerfreier Teil je Befreiung bis zum Freibetrag (je Person und Jahr), auf
+    # die Kategorien (= Tätigkeiten) in absteigender Höhe verteilt. Der Abzug in Zeile 78
+    # mindert den steuerlichen Gewinn; die Einnahmen bleiben in den Betriebseinnahmen.
+    steuerfrei_taetigkeiten: list[dict] = []
+    for paragraf in STEUERFREI_BEZEICHNUNG:
+        rest = freibetrag_3(paragraf, jahr)
+        posten = sorted(
+            ((name, betrag) for (p, name), betrag in steuerfrei_einnahmen.items() if p == paragraf),
+            key=lambda x: -x[1],
+        )
+        for name, einnahmen in posten:
+            einnahmen = einnahmen.quantize(q, ROUND_HALF_UP)
+            steuerfrei = max(min(einnahmen, rest), ZERO)
+            rest -= steuerfrei
+            steuerfrei_taetigkeiten.append({
+                "paragraf": paragraf, "taetigkeit": name, "einnahmen": einnahmen,
+                "steuerfrei": steuerfrei, "freibetrag": freibetrag_3(paragraf, jahr),
+            })
+    abzug_steuerfrei = sum((t["steuerfrei"] for t in steuerfrei_taetigkeiten), ZERO)
+    gewinn_verlust = (ueberschuss - abzug_steuerfrei).quantize(q, ROUND_HALF_UP)
 
     return {
         "jahr": jahr,
         "zeilen": zeilen,
         "summe_einnahmen": summe_einnahmen.quantize(q, ROUND_HALF_UP),
         "summe_ausgaben":  summe_ausgaben.quantize(q, ROUND_HALF_UP),
+        "ueberschuss":     ueberschuss,
+        "abzug_steuerfrei": abzug_steuerfrei,
+        "steuerfrei_taetigkeiten": steuerfrei_taetigkeiten,
         "gewinn_verlust":  gewinn_verlust,
         "anlage_zugaenge": anlage_summe.quantize(q, ROUND_HALF_UP),
         "aveur_afa":       aveur_afa.quantize(q, ROUND_HALF_UP),
+        # Issue #607: Anlage-Käufe ohne Eintrag im Anlagenverzeichnis - fehlen als Aufwand
+        "offene_anschaffungen": _offene_anschaffungen(db, von, bis),
         "nicht_zugeordnet": [
             {"zeile": z, "betrag": zeilen.get(z, ZERO), "kategorien": sorted(namen)}
             for z, namen in sorted(unbekannte_zeilen.items())
@@ -510,6 +634,14 @@ def _generate_pdf(daten: dict, unt: Unternehmen) -> bytes:
             f"(Kategorie {', '.join(nz['kategorien'])}) sind in keiner Summe enthalten. "
             "Bitte der Kategorie eine gültige EÜR-Zeile zuordnen.", fill=True, align="L")
 
+    # Issue #567: Gewinnermittlung - Abzug steuerfreier Einnahmen nach § 3 Nr. 26/26a EStG
+    if daten.get("abzug_steuerfrei"):
+        pdf.ln(2)
+        section_header("Ermittlung des Gewinns")
+        summen_row("Überschuss (Betriebseinnahmen − Betriebsausgaben)", daten["ueberschuss"])
+        zeile_row(formular_zeile(ZEILE_STEUERFREI_3_26, daten["jahr"]),
+                  "abzüglich steuerfreier Einnahmen nach § 3 Nr. 26, 26a, 26b EStG", -daten["abzug_steuerfrei"])
+
     pdf.ln(3)
     pdf.set_fill_color(30, 41, 59)
     pdf.set_text_color(255, 255, 255)
@@ -582,7 +714,14 @@ def _euer_kategorien_beitraege(
         kat: Optional[Kategorie] = e.kategorie
         kat_name = kat.name if kat else "Unbekannt"
 
+        einlage = _privat_bezahlt_beitrag(e)
+        if einlage:
+            add(ZEILE_EINLAGEN, "Privat bezahlte Betriebsausgaben", einlage, e)
+
         if kat and kat.kontenart == "Anlage":
+            # Issue #578: Vorsteuer aus dem Anlagekauf gehört in Zeile 57 (wie _berechne_euer)
+            for ust_zeile, ust_kat_name, ust_beitrag in _euer_ust_beitraege(e):
+                add(ust_zeile, ust_kat_name, ust_beitrag, e)
             continue
 
         haupt_zeile, haupt_beitrag = _euer_haupt_beitrag(e, ku_status[e.id])
@@ -634,6 +773,15 @@ class EUERZeileAuswahl(BaseModel):
     bezeichnung: str
     abschnitt: str
 
+class SteuerfreieTaetigkeit(BaseModel):
+    """Issue #567: Einnahmen einer Kategorie mit Steuerbefreiung nach § 3 Nr. 26/26a EStG."""
+    paragraf: str           # 3_26 | 3_26a
+    taetigkeit: str         # Kategoriename
+    einnahmen: Decimal      # Gesamtbetrag (Anlage S Kz 191/193)
+    steuerfrei: Decimal     # davon steuerfrei (Anlage S Kz 192/194, EÜR Zeile 78)
+    freibetrag: Decimal
+
+
 class EUERErgebnis(BaseModel):
     jahr: int
     zeilen: list[EUERZeile]
@@ -642,8 +790,14 @@ class EUERErgebnis(BaseModel):
     summe_einnahmen: Decimal
     summe_ausgaben: Decimal
     gewinn_verlust: Decimal
+    # Issue #567: Überschuss vor dem Abzug steuerfreier Einnahmen § 3 Nr. 26/26a (Zeile 78/79)
+    ueberschuss: Decimal = Decimal("0")
+    abzug_steuerfrei: Decimal = Decimal("0")
+    zeile_steuerfrei: int = 78
+    steuerfrei_taetigkeiten: list[SteuerfreieTaetigkeit] = []
     anlage_zugaenge: Decimal
     aveur_afa: Decimal
+    offene_anschaffungen: list[dict] = []  # Issue #607
     ist_kleinunternehmer: bool
     # Issue #470: Zeilennummern im Vordruck des Wirtschaftsjahres (für Summen-/AfA-Hinweise)
     zeile_summe_einnahmen: int = 23
@@ -721,8 +875,13 @@ def euer_berechnen(
         summe_einnahmen=daten["summe_einnahmen"],
         summe_ausgaben=daten["summe_ausgaben"],
         gewinn_verlust=daten["gewinn_verlust"],
+        ueberschuss=daten["ueberschuss"],
+        abzug_steuerfrei=daten["abzug_steuerfrei"],
+        zeile_steuerfrei=formular_zeile(ZEILE_STEUERFREI_3_26, daten["jahr"]),
+        steuerfrei_taetigkeiten=daten["steuerfrei_taetigkeiten"],
         anlage_zugaenge=daten["anlage_zugaenge"],
         aveur_afa=daten["aveur_afa"],
+        offene_anschaffungen=daten["offene_anschaffungen"],
         ist_kleinunternehmer=bool(unt.ist_kleinunternehmer),
         zeile_summe_einnahmen=formular_zeile(ZEILE_SUMME_EINNAHMEN, daten["jahr"]),
         zeile_summe_ausgaben=formular_zeile(ZEILE_SUMME_AUSGABEN, daten["jahr"]),

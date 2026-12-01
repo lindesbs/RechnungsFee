@@ -2,6 +2,7 @@ import { useState, useRef } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import {
   getMusterCsv,
+  speichereBlob,
   getSpalten,
   getImportVorschau,
   importDurchfuehren,
@@ -207,13 +208,8 @@ function ImportFlow({ typ }: { typ: ImportTyp }) {
   }
 
   async function musterDownload() {
-    const blob = await getMusterCsv(typ === 'gemischt' ? 'kunden' : typ)
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `muster_${typ === 'gemischt' ? 'kunden' : typ}.csv`
-    a.click()
-    URL.revokeObjectURL(url)
+    const t = typ === 'gemischt' ? 'kunden' : typ
+    await speichereBlob(await getMusterCsv(t), `muster_${t}.csv`)
   }
 
   function neuStarten() {
@@ -517,13 +513,7 @@ function RechnungenBelegeImportFlow() {
   const mappingUnveraendert = mappingStand === JSON.stringify(mapping)
 
   async function musterLaden() {
-    const blob = await getRechnungenImportMuster(typ)
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `muster_${typ}.csv`
-    a.click()
-    URL.revokeObjectURL(url)
+    await speichereBlob(await getRechnungenImportMuster(typ), `muster_${typ}.csv`)
   }
 
   async function vorschauLaden() {
@@ -548,7 +538,7 @@ function RechnungenBelegeImportFlow() {
   return (
     <div className="min-w-0 max-w-full space-y-5">
       <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
-        Importierte Rechnungen und Belege bleiben in offenen Posten und im Kontokorrent sichtbar. Importierte Ausgangsrechnungen können nicht neu als PDF erzeugt, versendet oder gemahnt werden. Das Original bleibt im Altsystem; vorhandene Originalbelege können weiterhin angehängt werden.
+        Importierte Rechnungen und Belege bleiben in offenen Posten und im Kontokorrent sichtbar. Importierte Ausgangsrechnungen können nicht neu als PDF erzeugt oder versendet werden, gemahnt werden können sie. Das Original bleibt im Altsystem; vorhandene Originalbelege können weiterhin angehängt werden – eine Mahnung schickt sie dann als Rechnungsanhang mit.
       </div>
       <div className="flex flex-wrap items-center gap-3">
         <label className="text-sm font-medium text-slate-700 dark:text-slate-300">CSV-Typ</label>

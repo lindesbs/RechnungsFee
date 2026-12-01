@@ -1,9 +1,11 @@
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery, useQueryClient, useMutation } from '@tanstack/react-query'
-import { getJournal, getUnternehmen, updateUnternehmen, getKleinunternehmerUmsatz, getFaelligeRechnungen, pruefZM, getLagerwarnungListe, getFristen, getGUVSchwellenwert, getUeberzahlungen, ueberzahlungAnerkennen, getOffeneForderungen, forderungAusbuchen, getKategorien, getCockpit, getMahnwesenEinstellungen, getMahnungenFaellig, type Rechnung, type Forderung, type CockpitDaten } from '../../api/client'
+import { getJournal, getUnternehmen, updateUnternehmen, getKleinunternehmerUmsatz, getFaelligeRechnungen, pruefZM, getLagerwarnungListe, getFristen, getGUVSchwellenwert, getUeberzahlungen, ueberzahlungAnerkennen, getOffeneForderungen, forderungAusbuchen, getKategorien, getCockpit, getMahnwesenEinstellungen, getMahnungenFaellig, getPostfachEingang, type Rechnung, type Forderung, type CockpitDaten } from '../../api/client'
 import { DateInput } from '../../components/DateInput'
-import { dashboardFilter } from '../../store/filterStore'
+import { InfoTooltip } from '../../components/InfoTooltip'
+import { UeberleitungDialog } from '../../components/UeberleitungDialog'
+import { dashboardFilter, journalFilter } from '../../store/filterStore'
 import { useMxAuto } from '../../hooks/useAnsicht'
 
 function formatEuro(val: string | number): string {
@@ -347,6 +349,58 @@ function MahnungenFaelligWidget() {
 }
 
 // ---------------------------------------------------------------------------
+// Rechnungspostfach-Widget (Issue #592) – nicht übernommene Rechnungen aus dem Postfach
+// ---------------------------------------------------------------------------
+
+function PostfachWidget() {
+  const navigate = useNavigate()
+  const { data: unt } = useQuery({ queryKey: ['unternehmen'], queryFn: getUnternehmen, staleTime: 1000 * 60 * 5 })
+  const { data: eintraege } = useQuery({
+    queryKey: ['postfach-eingang'],
+    queryFn: getPostfachEingang,
+    enabled: !!unt?.postfach_aktiv,
+  })
+  if (!unt?.postfach_aktiv || !eintraege || eintraege.length === 0) return null
+
+  const oeffnen = () => navigate('/rechnungen?typ=eingang&postfach=1')
+  const ANGEZEIGT = 5
+  const rest = eintraege.length - ANGEZEIGT
+
+  return (
+    <div className="rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/30 p-4 mb-4">
+      <div className="flex items-center justify-between mb-3">
+        <p className="text-sm font-semibold text-blue-800 dark:text-blue-300">
+          📬 {eintraege.length === 1 ? '1 neue Rechnung' : `${eintraege.length} neue Rechnungen`} im Rechnungspostfach
+        </p>
+        <button onClick={oeffnen} className="text-xs text-blue-600 dark:text-blue-400 hover:underline">
+          Zum Postfach →
+        </button>
+      </div>
+      <div className="space-y-1.5">
+        {eintraege.slice(0, ANGEZEIGT).map(e => (
+          <button key={e.id} onClick={oeffnen} className="w-full flex items-center justify-between gap-2 text-xs text-left">
+            <span className="min-w-0 truncate">
+              <span className="font-medium text-blue-800 dark:text-blue-300">{e.absender || e.original_name}</span>
+              {e.betreff && <span className="text-blue-600 dark:text-blue-400 ml-1.5">{e.betreff}</span>}
+            </span>
+            {e.mail_datum && (
+              <span className="shrink-0 text-blue-600 dark:text-blue-400">
+                {new Date(e.mail_datum).toLocaleDateString('de-DE')}
+              </span>
+            )}
+          </button>
+        ))}
+        {rest > 0 && (
+          <button onClick={oeffnen} className="text-xs text-blue-600 dark:text-blue-400 hover:underline">
+            + {rest} weitere
+          </button>
+        )}
+      </div>
+    </div>
+  )
+}
+
+// ---------------------------------------------------------------------------
 // Lieferantenguthaben-Widget (offene Verrechnungsposten)
 // ---------------------------------------------------------------------------
 
@@ -387,7 +441,11 @@ function LieferantenguthabenWidget() {
       typeof v === 'string' ? parseFloat(v) : v
     )
 
-  const ausgabeKats = kategorien?.filter(k => k.kontenart === 'Ausgabe') ?? []
+  // Kontenart „Ausgabe“ gibt es nicht (Aufwand/Erlös/Privat/Anlage) – die Liste war dadurch
+  // immer leer (Issue #502). Privateinlage (EÜR-Zeile 107) passt nicht zu einem Guthaben.
+  const ausgabeKats = kategorien?.filter(k => k.kontenart === 'Aufwand') ?? []
+  const privatKats = kategorien?.filter(k => k.kontenart === 'Privat' && k.euer_zeile !== 107) ?? []
+  const gewaehltePrivat = privatKats.some(k => String(k.id) === kategorieId)
 
   return (
     <div className="rounded-xl border border-orange-200 dark:border-orange-800 bg-orange-50 dark:bg-orange-950/30 p-4 mb-4">
@@ -432,18 +490,29 @@ function LieferantenguthabenWidget() {
             {ausbuchenId === f.id && (
               <div className="mt-2 p-3 bg-white dark:bg-zinc-800 rounded-lg border border-orange-200 dark:border-orange-700 space-y-2">
                 <p className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                  Forderungsausfall buchen ({fmt(f.betrag)})
+                  Guthaben ausbuchen ({fmt(f.betrag)})
                 </p>
                 <select
                   value={kategorieId}
                   onChange={e => setKategorieId(e.target.value)}
+                  aria-label="Kategorie zum Ausbuchen"
                   className="w-full text-xs border rounded p-1.5 bg-white dark:bg-zinc-700 dark:border-zinc-600 dark:text-zinc-200"
                 >
                   <option value="">Kategorie wählen …</option>
-                  {ausgabeKats.map((k: { id: number; name: string }) => (
-                    <option key={k.id} value={k.id}>{k.name}</option>
-                  ))}
+                  <optgroup label="Forderungsausfall">
+                    {ausgabeKats.map(k => <option key={k.id} value={k.id}>{k.name}</option>)}
+                  </optgroup>
+                  {f.typ === 'lieferantenguthaben' && privatKats.length > 0 && (
+                    <optgroup label="Privater Anteil">
+                      {privatKats.map(k => <option key={k.id} value={k.id}>{k.name}</option>)}
+                    </optgroup>
+                  )}
                 </select>
+                {gewaehltePrivat && (
+                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                    Wird mit Datum und Bankkonto der ursprünglichen Zahlung gebucht.
+                  </p>
+                )}
                 <input
                   value={notiz}
                   onChange={e => setNotiz(e.target.value)}
@@ -595,8 +664,29 @@ function KleinunternehmerWarnung() {
   if (!unt?.ist_kleinunternehmer || !ku) return null
 
   const prozent = Math.min((ku.umsatz_netto / ku.grenze_kritisch) * 100, 100)
-  const ueberschritten = ku.umsatz_netto >= ku.grenze_kritisch
+  // Grenze selbst ist noch erlaubt („nicht überschreitet“) - erst darüber gilt die Regelbesteuerung
+  const ueberschritten = ku.umsatz_netto > ku.grenze_kritisch
   const kritisch = ku.umsatz_netto >= ku.grenze_warnung
+  const grenzeText = `${formatEuro(ku.grenze_kritisch)}-Grenze${ku.ist_gruendungsjahr ? ' im Gründungsjahr' : ''}`
+
+  // Issue #491: Vorjahr über 25.000 € → § 19 gilt im laufenden Jahr gar nicht
+  if (ku.vorjahr_ueberschritten) {
+    return (
+      <div role="alert" className="rounded-lg border p-4 mb-4 bg-red-50 border-red-300 dark:bg-red-950 dark:border-red-800">
+        <div className="flex items-start gap-3">
+          <span className="text-xl" aria-hidden="true">🚨</span>
+          <div className="flex-1">
+            <p className="font-semibold text-sm text-red-800 dark:text-red-300">Kleinunternehmerregelung gilt {ku.jahr} nicht</p>
+            <p className="text-sm mt-0.5 text-red-700 dark:text-red-400">
+              Dein Umsatz {ku.vorjahr} lag mit {formatEuro(ku.umsatz_vorjahr)} über {formatEuro(ku.grenze_vorjahr)}. Damit bist
+              du {ku.jahr} regelbesteuert: Stelle Rechnungen mit Umsatzsteuer aus, nimm in den Unternehmensdaten den Haken
+              „Kleinunternehmer“ heraus und sprich mit deinem Steuerbüro oder Finanzamt.
+            </p>
+          </div>
+        </div>
+      </div>
+    )
+  }
 
   if (!kritisch) return null
 
@@ -616,8 +706,8 @@ function KleinunternehmerWarnung() {
           </p>
           <p className={`text-sm mt-0.5 ${ueberschritten ? 'text-red-700 dark:text-red-400' : 'text-amber-700 dark:text-amber-400'}`}>
             {ueberschritten
-              ? `Dein Netto-Jahresumsatz ${ku.jahr} beträgt ${formatEuro(ku.umsatz_netto)} und hat die 100.000 €-Grenze überschritten. Ab diesem Zeitpunkt bist du regelbesteuert – stelle ab sofort Rechnungen mit Umsatzsteuer aus und informiere dein Finanzamt.`
-              : `Dein Netto-Jahresumsatz ${ku.jahr} beträgt ${formatEuro(ku.umsatz_netto)} (${prozent.toFixed(1)} % der 100.000 €-Grenze). Bei Überschreitung wechselst du sofort zur Regelbesteuerung.`
+              ? `Dein Umsatz ${ku.jahr} beträgt ${formatEuro(ku.umsatz_netto)} und hat die ${grenzeText} überschritten. Ab dem Umsatz, mit dem die Grenze überschritten wurde, bist du regelbesteuert – stelle ab sofort Rechnungen mit Umsatzsteuer aus und informiere dein Finanzamt.`
+              : `Dein Umsatz ${ku.jahr} beträgt ${formatEuro(ku.umsatz_netto)} (${prozent.toFixed(1)} % der ${grenzeText}). Bei Überschreitung wechselst du sofort zur Regelbesteuerung.`
             }
           </p>
           <div className="mt-2 h-1.5 rounded-full bg-amber-200 dark:bg-amber-900 overflow-hidden">
@@ -765,8 +855,9 @@ const WIDGET_DEFS: Array<{ id: string; label: string; warnung: boolean; nurTrans
   { id: 'quicklinks',          label: 'Schnellzugriff',                     warnung: false },
   { id: 'zufluss_monitor',     label: 'Zufluss-Monitor (Transferleistungen)', warnung: false, nurTransferleistungen: true },
   { id: 'mahnwesen_faellig',   label: 'Mahnungen fällig',                   warnung: false, nurMahnwesen: true },
+  { id: 'postfach',            label: 'Rechnungspostfach',                  warnung: false },
   { id: 'cockpit_widget',      label: 'Cockpit (Monatsvergleich)',          warnung: false },
-  { id: 'kacheln',             label: 'Einnahmen / Ausgaben / Saldo',       warnung: false },
+  { id: 'kacheln',             label: 'Zahlungen (brutto) / Saldo',     warnung: false },
   { id: 'faellige',            label: 'Fällige Rechnungen',                 warnung: false },
   { id: 'letzte_buchungen',    label: 'Letzte Buchungen',                   warnung: false },
 ]
@@ -777,7 +868,7 @@ const DEFAULT_CONFIG: DashboardConfig = {
   widget_order: WIDGET_DEFS.map(w => w.id),
   widget_visibility: {
     ueberzahlung: true, lieferantenguthaben: true, lager: true,
-    quicklinks: true, zufluss_monitor: true, mahnwesen_faellig: true, faellige: true, letzte_buchungen: true,
+    quicklinks: true, zufluss_monitor: true, mahnwesen_faellig: true, postfach: true, faellige: true, letzte_buchungen: true,
   },
   quicklinks: [],
 }
@@ -795,9 +886,16 @@ function parseConfig(raw: string | null | undefined): DashboardConfig {
     const p = JSON.parse(raw) as Partial<DashboardConfig>
     const allIds = WIDGET_DEFS.map(w => w.id)
     const saved = Array.isArray(p.widget_order) ? p.widget_order.filter(id => allIds.includes(id)) : []
-    const missing = allIds.filter(id => !saved.includes(id))
+    // Neue Widgets an ihrer Standardposition einsortieren (hinter ihrem Vorgänger aus WIDGET_DEFS)
+    // statt ans Ende - sonst landet z. B. das Postfach-Widget (Issue #592) unter „Letzte Buchungen“
+    const order = [...saved]
+    allIds.forEach((id, i) => {
+      if (order.includes(id)) return
+      const vorgaenger = allIds.slice(0, i).reverse().find(v => order.includes(v))
+      order.splice(vorgaenger ? order.indexOf(vorgaenger) + 1 : 0, 0, id)
+    })
     return {
-      widget_order: [...saved, ...missing],
+      widget_order: order,
       widget_visibility: { ...DEFAULT_CONFIG.widget_visibility, ...(p.widget_visibility ?? {}) },
       quicklinks: Array.isArray(p.quicklinks) ? p.quicklinks : [],
     }
@@ -806,14 +904,13 @@ function parseConfig(raw: string | null | undefined): DashboardConfig {
 
 async function openExternUrl(url: string) {
   if (!url) return
-  try {
-    const { isTauri } = await import('@tauri-apps/api/core')
-    if (isTauri()) {
-      const { invoke } = await import('@tauri-apps/api/core')
-      await (invoke as (cmd: string, args?: Record<string, unknown>) => Promise<void>)('open_url', { url })
-      return
-    }
-  } catch { /* ignorieren */ }
+  const { isTauri, invoke } = await import('@tauri-apps/api/core')
+  if (isTauri()) {
+    // Programme/Pfade fragt Rust beim ersten Mal per Dialog nach (Security-Audit F12) –
+    // bei „Abbrechen“ kommt ein Fehler zurück, dann bewusst nichts weiter öffnen.
+    try { await invoke('open_url', { url }) } catch { /* abgebrochen oder nicht öffnbar */ }
+    return
+  }
   window.open(url, '_blank', 'noopener')
 }
 
@@ -1099,6 +1196,28 @@ function trendPfeil(jetzt: number, vorjahr: number): { pfeil: string; farbe: str
   return { pfeil: '→', farbe: 'text-slate-400', diff: `±0 %` }
 }
 
+// Issue #603: Rechenwege von Cockpit-Widget und Kacheln offenlegen
+const COCKPIT_HINWEIS =
+  'Netto-Beträge (ohne Umsatzsteuer/Vorsteuer) des laufenden Monats, gerechnet wie die EÜR: ' +
+  'nur Kategorien mit EÜR-Zeile, ohne Anlagekäufe, ohne Umsatzsteuer-Zahlungen/-Erstattungen ans ' +
+  'Finanzamt und ohne Privatbuchungen.'
+const KACHELN_HINWEIS =
+  'Brutto-Beträge (mit Umsatzsteuer/Vorsteuer) aller Buchungen im gewählten Zeitraum, so wie das Geld ' +
+  'geflossen ist. Mitgezählt werden auch Anlagekäufe, Umsatzsteuer-Zahlungen/-Erstattungen und ' +
+  'Kategorien ohne EÜR-Zeile, nicht aber Privatbuchungen und durchlaufende Posten. Deshalb weichen die ' +
+  'Werte vom Cockpit (netto, nur EÜR-relevant) und von der EÜR ab.'
+
+function zeitraumText(modus: FilterModus, monat: string, datum: string, von: string, bis: string, jahr: number): string {
+  const de = (iso: string) => iso ? iso.split('-').reverse().join('.') : '…'
+  if (modus === 'monat') {
+    const [j, m] = monat.split('-').map(Number)
+    return new Date(j, (m || 1) - 1, 1).toLocaleDateString('de-DE', { month: 'long', year: 'numeric' })
+  }
+  if (modus === 'datum') return de(datum)
+  if (modus === 'zeitraum') return `${de(von)} – ${de(bis)}`
+  return String(jahr)
+}
+
 function CockpitWidget() {
   const navigate = useNavigate()
   const now      = new Date()
@@ -1146,8 +1265,11 @@ function CockpitWidget() {
     <div className="bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700">
       <div className="px-5 py-3 border-b border-slate-100 dark:border-slate-700 flex items-center justify-between">
         <div>
-          <h3 className="font-semibold text-slate-700 dark:text-slate-200">Cockpit</h3>
-          <p className="text-xs text-slate-400 dark:text-slate-500">{monatLabel} · netto</p>
+          <h3 className="font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+            Cockpit
+            <InfoTooltip side="bottom" text={COCKPIT_HINWEIS} />
+          </h3>
+          <p className="text-xs text-slate-400 dark:text-slate-500">{monatLabel} (immer der laufende Monat) · netto</p>
         </div>
         <button
           onClick={() => navigate('/cockpit')}
@@ -1187,7 +1309,10 @@ export function Dashboard() {
   const qc = useQueryClient()
   const [konfModus, setKonfModus] = useState(false)
 
-  // Filter: Lazy-Init aus Store → bleibt beim Navigieren erhalten bis Programmende
+  // Filter: Lazy-Init aus Store → bleibt beim Navigieren erhalten bis Programmende.
+  // Das Schreiben in den modulweiten Store ist gewollt (überlebt das Unmount der Seite) und
+  // passiert nur in Event-Handlern, nie beim Rendern - deshalb hier bewusst freigegeben.
+  /* eslint-disable react-hooks/immutability */
   const [filterModus, _setFilterModus] = useState<FilterModus>(() => (dashboardFilter.modus as FilterModus) ?? 'monat')
   const setFilterModus = (m: FilterModus) => { dashboardFilter.modus = m; _setFilterModus(m) }
 
@@ -1202,6 +1327,7 @@ export function Dashboard() {
 
   const [datumBis, _setDatumBis] = useState<string>(() => dashboardFilter.datumBis)
   const setDatumBis = (d: string) => { dashboardFilter.datumBis = d; _setDatumBis(d) }
+  /* eslint-enable react-hooks/immutability */
 
   const aktivesJahr = new Date().getFullYear()
   const filterParams =
@@ -1269,7 +1395,8 @@ export function Dashboard() {
   const alle = eintraege ?? []
 
   // Betriebsbuchungen (ohne Privat)
-  const betrieb = alle.filter((e) => e.kategorie_kontenart !== 'Privat')
+  // Issue #564: Durchlaufende Posten (Neutral) sind weder Einnahme noch Ausgabe
+  const betrieb = alle.filter((e) => e.kategorie_kontenart !== 'Privat' && e.kategorie_kontenart !== 'Neutral')
   const privat  = alle.filter((e) => e.kategorie_kontenart === 'Privat')
 
   const einnahmen = betrieb
@@ -1279,6 +1406,38 @@ export function Dashboard() {
     .filter((e) => e.art === 'Ausgabe')
     .reduce((s, e) => s + parseFloat(e.brutto_betrag), 0)
   const saldo = einnahmen - ausgaben
+  const kachelZeitraum = zeitraumText(filterModus, monat, datum, datumVon, datumBis, aktivesJahr)
+
+  // Issue #603 Stufe 2: Kachel öffnet das Journal mit demselben Zeitraum (+ Art). Übrige
+  // Journal-Filter werden zurückgesetzt, damit nichts unbemerkt weiter filtert.
+  function zeigeImJournal(artFilter: '' | 'Einnahme' | 'Ausgabe', kategorieId = '') {
+    const istJahr = filterModus !== 'monat' && filterModus !== 'datum' && filterModus !== 'zeitraum'
+    Object.assign(journalFilter, {
+      modus: istJahr ? 'alle' : filterModus,
+      monat, datum, datumVon, datumBis,
+      jahr: aktivesJahr,
+      art: artFilter,
+      kategorieId,
+      zahlungsartTyp: '',
+      nurBebuchte: false,
+      suche: '',
+    })
+    navigate('/journal')
+  }
+  // Issue #603 Stufe 3: Datumsbereich der Kacheln für die Überleitung
+  function kachelDatumsbereich(): { von: string; bis: string } {
+    if (filterModus === 'monat') {
+      const [y, m] = monat.split('-').map(Number)
+      const letzter = new Date(y, m, 0).getDate()
+      return { von: `${monat}-01`, bis: `${monat}-${String(letzter).padStart(2, '0')}` }
+    }
+    if (filterModus === 'datum') return { von: datum, bis: datum }
+    if (filterModus === 'zeitraum') return { von: datumVon, bis: datumBis }
+    return { von: `${aktivesJahr}-01-01`, bis: `${aktivesJahr}-12-31` }
+  }
+  const [zeigUeberleitung, setZeigUeberleitung] = useState(false)
+  const kachelKlasse ='text-left w-full bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 p-5 hover:border-blue-300 dark:hover:border-blue-600 hover:shadow-sm transition-colors cursor-pointer'
+  const kachelTitel = 'Buchungen im Journal anzeigen (dort stehen zusätzlich Privatbuchungen und durchlaufende Posten, die hier nicht mitzählen)'
   const letzteEintraege = alle
 
   // §11b SGB II Zuflussprinzip: Einnahmen und Ausgaben brutto (tatsächlich geflossene Beträge)
@@ -1286,7 +1445,7 @@ export function Dashboard() {
   // Verlust = 0 (negatives Einkommen gibt es bei §11b nicht)
   function calcZufluss(entries: typeof aktuelleEintraege) {
     const list = (entries ?? []).filter(
-      (e) => e.kategorie_kontenart !== 'Privat' && e.beschreibung !== 'Kassenanfangsbestand'
+      (e) => e.kategorie_kontenart !== 'Privat' && e.kategorie_kontenart !== 'Neutral' && e.beschreibung !== 'Kassenanfangsbestand'
     )
     const ein = list.filter((e) => e.art === 'Einnahme').reduce((s, e) => s + parseFloat(e.brutto_betrag), 0)
     const aus = list.filter((e) => e.art === 'Ausgabe').reduce((s, e) => s + parseFloat(e.brutto_betrag), 0)
@@ -1332,6 +1491,7 @@ export function Dashboard() {
       case 'mahnwesen_faellig':
         if (!zeigeMahnwesen) return null
         return (vis.mahnwesen_faellig ?? true) ? <MahnungenFaelligWidget key="mahnwesen_faellig" /> : null
+      case 'postfach': return (vis.postfach ?? true) ? <PostfachWidget key="postfach" /> : null
       case 'zufluss_monitor':
         if (!zeigeZuflussMonitor) return null
         if (!(vis.zufluss_monitor ?? true)) return null
@@ -1350,19 +1510,41 @@ export function Dashboard() {
       case 'kacheln':
         return (
           <div key="kacheln">
+            <p className="text-xs text-slate-400 dark:text-slate-500 mb-2 pl-1 flex items-center gap-1.5">
+              Zahlungen {kachelZeitraum} · brutto
+              <InfoTooltip side="bottom" text={KACHELN_HINWEIS} />
+              <button
+                type="button"
+                onClick={() => setZeigUeberleitung(true)}
+                className="ml-2 text-blue-500 hover:text-blue-700 dark:hover:text-blue-300"
+              >
+                Woher kommt der Unterschied zum Cockpit?
+              </button>
+            </p>
+            {zeigUeberleitung && (
+              <UeberleitungDialog
+                {...kachelDatumsbereich()}
+                zeitraumLabel={kachelZeitraum}
+                onClose={() => setZeigUeberleitung(false)}
+                onKategorie={(z, seite) => {
+                  setZeigUeberleitung(false)
+                  zeigeImJournal(seite === 'eingaenge' ? 'Einnahme' : 'Ausgabe', z.kategorie_id !== null ? String(z.kategorie_id) : '')
+                }}
+              />
+            )}
             <div className="grid grid-cols-3 gap-4 mb-2">
-              <div className="bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 p-5">
-                <p className="text-sm text-slate-500 dark:text-slate-400 mb-1">Betriebseinnahmen</p>
+              <button type="button" onClick={() => zeigeImJournal('Einnahme')} title={kachelTitel} className={kachelKlasse}>
+                <p className="text-sm text-slate-500 dark:text-slate-400 mb-1">Zahlungseingänge</p>
                 <p className="text-2xl font-bold text-green-600">{loaded ? formatEuro(einnahmen) : '—'}</p>
-              </div>
-              <div className="bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 p-5">
-                <p className="text-sm text-slate-500 dark:text-slate-400 mb-1">Betriebsausgaben</p>
+              </button>
+              <button type="button" onClick={() => zeigeImJournal('Ausgabe')} title={kachelTitel} className={kachelKlasse}>
+                <p className="text-sm text-slate-500 dark:text-slate-400 mb-1">Zahlungsausgänge</p>
                 <p className="text-2xl font-bold text-red-600">{loaded ? formatEuro(ausgaben) : '—'}</p>
-              </div>
-              <div className="bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 p-5">
+              </button>
+              <button type="button" onClick={() => zeigeImJournal('')} title={kachelTitel} className={kachelKlasse}>
                 <p className="text-sm text-slate-500 dark:text-slate-400 mb-1">Saldo</p>
                 <p className={`text-2xl font-bold ${saldo >= 0 ? 'text-blue-600' : 'text-red-700'}`}>{loaded ? formatEuro(saldo) : '—'}</p>
-              </div>
+              </button>
             </div>
             {hatPrivatbuchungen ? (
               <p className="text-xs text-slate-400 dark:text-slate-500 mb-6 pl-1">

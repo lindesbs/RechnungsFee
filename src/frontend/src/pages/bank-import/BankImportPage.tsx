@@ -7,18 +7,21 @@ import { bankImportFilter, type BankImportFilterModus } from '../../store/filter
 import {
   getKonten,
   getBankTemplates,
-  getBankTransaktionen,
+  getBankTransaktionen, getBankTransaktionsJahre,
   vorschauBankImport,
-  vorschauBankImportPfad,
+  leseGedroppteDatei,
   importiereBankTransaktionen,
   bucheTransaktion,
   verknuepfeBankTransaktionMitJournal,
   abgleichTransaktion,
+  getUmbuchungVorschlag,
+  bucheUmbuchung,
   autoBuchen,
   ueberzahlungAnerkennen,
   loescheTransaktion,
   loescheUngebuchte,
   klassifiziereBankTransaktion,
+  getKategorien,
   isTauri,
   type Konto,
   type BankTemplate,
@@ -27,6 +30,8 @@ import {
   type BankAbgleichVorschlag,
 } from '../../api/client'
 import { BuchungForm } from '../journal/BuchungForm'
+import { betragPasst, jahresAuswahl } from '../../utils/betragssuche'
+import { BuchungsHinweisDialog } from '../../components/BuchungsHinweisDialog'
 import { useMxAuto } from '../../hooks/useAnsicht'
 
 // Bei sehr großen Import-Dateien werden nur die ersten N Zeilen gerendert – ungebremstes
@@ -51,6 +56,32 @@ function ibanFmt(iban: string): string {
   return iban.replace(/(.{4})/g, '$1 ').trim()
 }
 
+/** Dropdown zur Kontowahl im Import-Dialog (E-Mail-Treffer, Übersteuerung, ohne IBAN). */
+function KontoSelect({ konten, value, mitLeerOption = false, onWahl }: {
+  konten: Konto[]
+  value: number
+  mitLeerOption?: boolean
+  onWahl: (id: number) => void
+}) {
+  return (
+    <div>
+      <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">Konto</label>
+      <select
+        value={value || ''}
+        onChange={e => onWahl(Number(e.target.value))}
+        className="w-full border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm bg-white dark:bg-slate-700 text-slate-800 dark:text-slate-100"
+      >
+        {mitLeerOption && <option value="">– Konto wählen –</option>}
+        {konten.map(k => (
+          <option key={k.id} value={k.id}>
+            {k.name} ({k.anbieter}){k.kontotyp === 'mischkonto' ? ' – Mischkonto' : ''}
+          </option>
+        ))}
+      </select>
+    </div>
+  )
+}
+
 
 // ---------------------------------------------------------------------------
 // Import-Dialog (3 Schritte)
@@ -63,6 +94,8 @@ type AnalyseStatus =
   | { art: 'laden' }
   | { art: 'iban_match'; iban: string; kontoId: number; kontoName: string }
   | { art: 'iban_kein_konto'; iban: string }
+  | { art: 'email_match'; email: string; kontoId: number; kontoName: string }
+  | { art: 'email_auswahl'; email: string; kontoIds: number[] }
   | { art: 'kein_iban' }
 
 interface ImportDialogProps {
@@ -77,51 +110,74 @@ function ImportDialog({ konten, templates, onClose, onErfolg }: ImportDialogProp
   const [datei, setDatei] = useState<File | null>(null)
   const [templateId, setTemplateId] = useState<string>('')
   const [manuellKontoId, setManuellKontoId] = useState<number>(konten[0]?.id ?? 0)
+  const [freieKontoauswahl, setFreieKontoauswahl] = useState(false)
   const [analyseStatus, setAnalyseStatus] = useState<AnalyseStatus>({ art: 'idle' })
   const [vorschau, setVorschau] = useState<BankVorschauResponse | null>(null)
   const [auswahl, setAuswahl] = useState<Set<string>>(new Set())
   const [fehler, setFehler] = useState<string | null>(null)
-  const [tauriPfad, setTauriPfad] = useState<string | null>(null)
   const inputRef = useRef<HTMLInputElement>(null)
 
   const geschaeftskonten = useMemo(() => konten.filter(k => k.kontotyp !== 'privat'), [konten])
 
-  // Welches kontoId wird letztendlich für den Import verwendet
+  // Welches kontoId wird letztendlich für den Import verwendet.
+  // Bei mehreren E-Mail-Treffern zählt nur die bewusste Auswahl, nicht das erste Konto der Liste.
   const aktuellesKontoId: number | null =
     analyseStatus.art === 'iban_match' ? analyseStatus.kontoId :
-    analyseStatus.art === 'kein_iban' ? manuellKontoId :
+    analyseStatus.art === 'email_match'
+      ? (freieKontoauswahl ? (manuellKontoId || null) : analyseStatus.kontoId) :
+    analyseStatus.art === 'email_auswahl' ? (manuellKontoId || null) :
+    analyseStatus.art === 'kein_iban' ? (manuellKontoId || null) :
     null
+
+  const uebernehmeVorschau = useCallback((result: BankVorschauResponse) => {
+    if (result.erkanntes_template) setTemplateId(result.erkanntes_template)
+    setVorschau(result)
+    setAuswahl(new Set(result.transaktionen.filter(t => !t.ist_duplikat).map(t => t.dedupe_hash)))
+
+    const emailIds = result.email_konto_ids
+    if (result.konto_iban && result.erkanntes_konto_id) {
+      const konto = geschaeftskonten.find(k => k.id === result.erkanntes_konto_id)
+      setAnalyseStatus({
+        art: 'iban_match',
+        iban: result.konto_iban,
+        kontoId: result.erkanntes_konto_id,
+        kontoName: konto?.name ?? `Konto #${result.erkanntes_konto_id}`,
+      })
+    } else if (result.konto_iban && !result.erkanntes_konto_id) {
+      setAnalyseStatus({ art: 'iban_kein_konto', iban: result.konto_iban })
+    } else if (result.erkannte_email && emailIds.length > 1 && !result.erkanntes_konto_id) {
+      setManuellKontoId(0)
+      setAnalyseStatus({ art: 'email_auswahl', email: result.erkannte_email, kontoIds: emailIds })
+    } else if (result.erkanntes_konto_id && result.erkannte_email) {
+      const konto = geschaeftskonten.find(k => k.id === result.erkanntes_konto_id)
+      setAnalyseStatus({
+        art: 'email_match',
+        email: result.erkannte_email,
+        kontoId: result.erkanntes_konto_id,
+        kontoName: konto?.name ?? `Konto #${result.erkanntes_konto_id}`,
+      })
+    } else {
+      setManuellKontoId(prev => prev || geschaeftskonten[0]?.id || 0)
+      setAnalyseStatus({ art: 'kein_iban' })
+    }
+  }, [geschaeftskonten])
 
   async function analysiere() {
     if (!datei) return
     setFehler(null)
+    setFreieKontoauswahl(false)
     setAnalyseStatus({ art: 'laden' })
     try {
-      const result = await vorschauBankImport(datei, undefined, templateId || undefined)
-      if (result.erkanntes_template) setTemplateId(result.erkanntes_template)
-      setVorschau(result)
-      setAuswahl(new Set(result.transaktionen.filter(t => !t.ist_duplikat).map(t => t.dedupe_hash)))
-
-      if (result.konto_iban && result.erkanntes_konto_id) {
-        const konto = geschaeftskonten.find(k => k.id === result.erkanntes_konto_id)
-        setAnalyseStatus({
-          art: 'iban_match',
-          iban: result.konto_iban,
-          kontoId: result.erkanntes_konto_id,
-          kontoName: konto?.name ?? `Konto #${result.erkanntes_konto_id}`,
-        })
-      } else if (result.konto_iban && !result.erkanntes_konto_id) {
-        setAnalyseStatus({ art: 'iban_kein_konto', iban: result.konto_iban })
-      } else {
-        setAnalyseStatus({ art: 'kein_iban' })
-      }
+      uebernehmeVorschau(await vorschauBankImport(datei, undefined, templateId || undefined))
     } catch (e: unknown) {
       setFehler((e as Error).message)
       setAnalyseStatus({ art: 'idle' })
     }
   }
 
-  // Tauri auf Windows: HTML5-Drop feuert nicht – stattdessen tauri://drag-drop hören
+  // Desktop-App: Tauri fängt Drops nativ ab (unter Windows kommt kein HTML5-Drop an) und liefert
+  // nur Pfade. Tauri liest die Datei, danach Upload wie bei einer ausgewählten Datei
+  // (Security-Audit F5: das Backend nimmt keine Pfade an).
   useEffect(() => {
     if (!isTauri() || schritt !== 1) return
     let unlisten: (() => void) | undefined
@@ -131,68 +187,62 @@ function ImportDialog({ konten, templates, onClose, onErfolg }: ImportDialogProp
       const erlaubte = (Array.isArray(paths) ? paths : [])
         .filter((p: string) => /\.(csv|txt|xml|zip)$/i.test(p))
       if (erlaubte.length === 0) return
-      const pfad = erlaubte[0]
-      const name = pfad.replace(/\\/g, '/').split('/').pop() ?? 'import.csv'
-      setFehler(null)
-      setAnalyseStatus({ art: 'idle' })
-      setVorschau(null)
-      setTauriPfad(pfad)
-      setTemplateId('') // Neue Datei: Template zurück auf automatische Erkennung
+      neueDateiZuruecksetzen()
       try {
+        const f = await leseGedroppteDatei(erlaubte[0])
+        setDatei(f)
         // bewusst undefined statt templateId: Neue Datei immer automatisch erkennen
         // (liest templateId nicht → kein Stale-Closure-Problem, kein Eintrag im Dep-Array nötig)
-        const result = await vorschauBankImportPfad(pfad, undefined, undefined)
-        if (result.erkanntes_template) setTemplateId(result.erkanntes_template)
-        setVorschau(result)
-        setAuswahl(new Set(result.transaktionen.filter(t => !t.ist_duplikat).map(t => t.dedupe_hash)))
-        setDatei(new File([new Blob()], name))
-        if (result.konto_iban && result.erkanntes_konto_id) {
-          const konto = geschaeftskonten.find(k => k.id === result.erkanntes_konto_id)
-          setAnalyseStatus({
-            art: 'iban_match',
-            iban: result.konto_iban,
-            kontoId: result.erkanntes_konto_id,
-            kontoName: konto?.name ?? `Konto #${result.erkanntes_konto_id}`,
-          })
-        } else if (result.konto_iban && !result.erkanntes_konto_id) {
-          setAnalyseStatus({ art: 'iban_kein_konto', iban: result.konto_iban })
-        } else {
-          setAnalyseStatus({ art: 'kein_iban' })
-        }
+        uebernehmeVorschau(await vorschauBankImport(f, undefined, undefined))
       } catch (e: unknown) {
         setFehler((e as Error).message)
       }
     }).then((fn) => { unlisten = fn })
     return () => { unlisten?.() }
-  }, [schritt, geschaeftskonten])
+  }, [schritt, uebernehmeVorschau])
 
   function handleDrop(e: React.DragEvent) {
     e.preventDefault()
     const f = e.dataTransfer.files[0]
     if (f) {
       setDatei(f)
-      setTauriPfad(null)
-      setAnalyseStatus({ art: 'idle' })
-      setVorschau(null)
-      setFehler(null)
-      setTemplateId('') // Neue Datei: Template zurück auf automatische Erkennung
+      neueDateiZuruecksetzen()
     }
   }
 
   // Bei manueller Kontoauswahl: Vorschau mit konto_id neu laden (Duplikat-Check)
   async function ladeVorschauMitKonto(kontoId: number) {
-    if (!datei && !tauriPfad) return
+    if (!datei) return
     setFehler(null)
     try {
-      const result = tauriPfad
-        ? await vorschauBankImportPfad(tauriPfad, kontoId, templateId || undefined)
-        : await vorschauBankImport(datei!, kontoId, templateId || undefined)
+      const result = await vorschauBankImport(datei, kontoId, templateId || undefined)
       setVorschau(result)
       setAuswahl(new Set(result.transaktionen.filter(t => !t.ist_duplikat).map(t => t.dedupe_hash)))
     } catch (e: unknown) {
       setFehler((e as Error).message)
     }
   }
+
+  // Zustand zurücksetzen, wenn eine neue Datei ins Spiel kommt (Template wieder auf Automatik)
+  function neueDateiZuruecksetzen() {
+    setFehler(null)
+    setFreieKontoauswahl(false)
+    setAnalyseStatus({ art: 'idle' })
+    setVorschau(null)
+    setTemplateId('')
+  }
+
+  // Manuell gewähltes Konto übernehmen und Vorschau neu laden (0 = noch nichts gewählt)
+  function waehleKonto(id: number) {
+    setManuellKontoId(id)
+    if (id) ladeVorschauMitKonto(id)
+  }
+
+  // Bei mehreren E-Mail-Treffern ohne Übersteuerung: nur die Kandidaten zur Auswahl
+  const sichtbareKonten =
+    analyseStatus.art === 'email_auswahl' && !freieKontoauswahl
+      ? geschaeftskonten.filter(k => k.id != null && analyseStatus.kontoIds.includes(k.id))
+      : geschaeftskonten
 
   const txAuswahl = vorschau?.transaktionen.filter(t => auswahl.has(t.dedupe_hash)) ?? []
   const txDuplikate = vorschau?.transaktionen.filter(t => t.ist_duplikat).length ?? 0
@@ -285,11 +335,7 @@ function ImportDialog({ konten, templates, onClose, onErfolg }: ImportDialogProp
                   type="file" accept=".csv,.txt,.xml,.zip" className="hidden"
                   onChange={e => {
                     setDatei(e.target.files?.[0] ?? null)
-                    setTauriPfad(null)
-                    setAnalyseStatus({ art: 'idle' })
-                    setVorschau(null)
-                    setFehler(null)
-                    setTemplateId('') // Neue Datei: Template zurück auf automatische Erkennung
+                    neueDateiZuruecksetzen()
                   }}
                 />
               </div>
@@ -356,32 +402,68 @@ function ImportDialog({ konten, templates, onClose, onErfolg }: ImportDialogProp
                 </div>
               )}
 
-              {analyseStatus.art === 'kein_iban' && (
+              {analyseStatus.art === 'email_match' && (
                 <div className="space-y-2">
-                  <div className="flex items-start gap-2 p-3 bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-xl">
-                    <span className="text-blue-500 text-base leading-none mt-0.5">ℹ</span>
-                    <p className="text-xs text-blue-700 dark:text-blue-300">
-                      Kein Konto in der CSV erkannt. Bitte manuell auswählen.
+                  <div className="flex items-start gap-2 p-3 bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 rounded-xl">
+                    <span className="text-green-500 text-base leading-none mt-0.5">✓</span>
+                    <div className="flex-1">
+                      <p className="text-xs text-green-700 dark:text-green-300">
+                        Konto „{analyseStatus.kontoName}“ über {analyseStatus.email} erkannt.
+                      </p>
+                      {!freieKontoauswahl && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setManuellKontoId(analyseStatus.kontoId)
+                            setFreieKontoauswahl(true)
+                          }}
+                          className="mt-1 text-xs font-medium text-green-700 dark:text-green-300 underline hover:no-underline"
+                        >
+                          Anderes Konto wählen
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {freieKontoauswahl && (
+                    <KontoSelect konten={geschaeftskonten} value={manuellKontoId} onWahl={waehleKonto} />
+                  )}
+                </div>
+              )}
+
+              {(analyseStatus.art === 'email_auswahl' || analyseStatus.art === 'kein_iban') && (
+                <div className="space-y-2">
+                  <div className={`flex items-start gap-2 p-3 rounded-xl border ${
+                    analyseStatus.art === 'kein_iban'
+                      ? 'bg-blue-50 dark:bg-blue-900/20 border-blue-200 dark:border-blue-800'
+                      : 'bg-green-50 dark:bg-green-900/20 border-green-200 dark:border-green-800'
+                  }`}>
+                    <span className={`text-base leading-none mt-0.5 ${analyseStatus.art === 'kein_iban' ? 'text-blue-500' : 'text-green-500'}`}>
+                      {analyseStatus.art === 'kein_iban' ? 'ℹ' : '✓'}
+                    </span>
+                    <p className={`text-xs ${
+                      analyseStatus.art === 'kein_iban'
+                        ? 'text-blue-700 dark:text-blue-300'
+                        : 'text-green-700 dark:text-green-300'
+                    }`}>
+                      {analyseStatus.art === 'kein_iban' && 'Kein Konto in der CSV erkannt. Bitte manuell auswählen.'}
+                      {analyseStatus.art === 'email_auswahl' && `${analyseStatus.email} passt zu mehreren Konten. Bitte wähle das passende.`}
                     </p>
                   </div>
-                  <div>
-                    <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">Konto</label>
-                    <select
-                      value={manuellKontoId}
-                      onChange={e => {
-                        const id = Number(e.target.value)
-                        setManuellKontoId(id)
-                        ladeVorschauMitKonto(id)
-                      }}
-                      className="w-full border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm bg-white dark:bg-slate-700 text-slate-800 dark:text-slate-100"
+                  {analyseStatus.art === 'email_auswahl' && !freieKontoauswahl && (
+                    <button
+                      type="button"
+                      onClick={() => setFreieKontoauswahl(true)}
+                      className="text-xs font-medium text-green-700 dark:text-green-300 underline hover:no-underline"
                     >
-                      {geschaeftskonten.map(k => (
-                        <option key={k.id} value={k.id}>
-                          {k.name} ({k.anbieter}){k.kontotyp === 'mischkonto' ? ' – Mischkonto' : ''}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+                      Anderes Konto wählen
+                    </button>
+                  )}
+                  <KontoSelect
+                    konten={sichtbareKonten}
+                    value={manuellKontoId}
+                    mitLeerOption={analyseStatus.art === 'email_auswahl'}
+                    onWahl={waehleKonto}
+                  />
                   {vorschau && (
                     <p className="text-xs text-slate-500 dark:text-slate-400">
                       {vorschau.transaktionen.length} Transaktionen
@@ -507,6 +589,13 @@ function ImportDialog({ konten, templates, onClose, onErfolg }: ImportDialogProp
                       </p>
                     </div>
                   )}
+                  {autoBuchenMut.data.hinweis && (
+                    <div className="col-span-2 bg-amber-50 dark:bg-amber-950 border border-amber-200 dark:border-amber-800 rounded-xl p-3">
+                      <p className="text-xs text-amber-800 dark:text-amber-300">
+                        ⚠️ {autoBuchenMut.data.hinweis}
+                      </p>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -530,9 +619,9 @@ function ImportDialog({ konten, templates, onClose, onErfolg }: ImportDialogProp
                   >
                     {analyseStatus.art === 'laden' ? 'Analysiere…' : 'Analysieren'}
                   </button>
-                ) : analyseStatus.art === 'iban_match' || analyseStatus.art === 'kein_iban' ? (
+                ) : analyseStatus.art === 'iban_match' || analyseStatus.art === 'kein_iban' || analyseStatus.art === 'email_match' || analyseStatus.art === 'email_auswahl' ? (
                   <button
-                    disabled={analyseStatus.art === 'kein_iban' && !manuellKontoId}
+                    disabled={!aktuellesKontoId}
                     onClick={() => setSchritt(2)}
                     className="px-4 py-2 text-sm bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-40"
                   >
@@ -587,21 +676,37 @@ function KlassifizierungBadge({ tx }: { tx: BankTransaktion }) {
 interface KlassifizierungAktionenProps {
   tx: BankTransaktion
   onSetzen: (tx: BankTransaktion, patch: { ist_geschaeftlich: boolean; ignoriert: boolean }) => void
+  onUmbuchung: (tx: BankTransaktion) => void
   pending: boolean
 }
 
-function KlassifizierungAktionen({ tx, onSetzen, pending }: KlassifizierungAktionenProps) {
+function KlassifizierungAktionen({ tx, onSetzen, onUmbuchung, pending }: KlassifizierungAktionenProps) {
   if (tx.journal_id || tx.ist_privatentnahme || tx.ist_einlage || tx.ist_rueckerstattung) return null
+
+  const umbuchungKnopf = (
+    <button
+      onClick={() => onUmbuchung(tx)}
+      disabled={pending}
+      title="Geld zwischen deinen eigenen Konten, z. B. aufs Rücklagenkonto, zu PayPal oder in die Kasse"
+      className="text-[11px] text-blue-600 dark:text-blue-400 hover:underline disabled:opacity-40"
+    >
+      Umbuchung
+    </button>
+  )
 
   if (!tx.ist_geschaeftlich || tx.ignoriert) {
     return (
-      <button
-        onClick={() => onSetzen(tx, { ist_geschaeftlich: true, ignoriert: false })}
-        disabled={pending}
-        className="text-[11px] text-blue-600 dark:text-blue-400 hover:underline disabled:opacity-40"
-      >
-        Zurücksetzen
-      </button>
+      <div className="flex items-center gap-2 mt-1">
+        <button
+          onClick={() => onSetzen(tx, { ist_geschaeftlich: true, ignoriert: false })}
+          disabled={pending}
+          className="text-[11px] text-blue-600 dark:text-blue-400 hover:underline disabled:opacity-40"
+        >
+          Zurücksetzen
+        </button>
+        {/* Bisher wurden Umbuchungen ignoriert - so lassen sie sich nachträglich buchen */}
+        {tx.ignoriert && umbuchungKnopf}
+      </div>
     )
   }
 
@@ -614,6 +719,7 @@ function KlassifizierungAktionen({ tx, onSetzen, pending }: KlassifizierungAktio
       >
         Privat
       </button>
+      {umbuchungKnopf}
       <button
         onClick={() => onSetzen(tx, { ist_geschaeftlich: true, ignoriert: true })}
         disabled={pending}
@@ -626,19 +732,124 @@ function KlassifizierungAktionen({ tx, onSetzen, pending }: KlassifizierungAktio
 }
 
 // ---------------------------------------------------------------------------
+// Umbuchung zwischen eigenen Konten (Geldtransit)
+// ---------------------------------------------------------------------------
+
+type UmbuchungWahl = { art: 'transaktion'; txId: number } | { art: 'kasse' } | { art: 'keine' }
+
+function UmbuchungDialog({ tx, onBuchen, onClose, pending }: {
+  tx: BankTransaktion
+  onBuchen: (wahl: UmbuchungWahl) => void
+  onClose: () => void
+  pending: boolean
+}) {
+  const { data, isLoading } = useQuery({
+    queryKey: ['umbuchung-vorschlag', tx.id],
+    queryFn: () => getUmbuchungVorschlag(tx.id),
+  })
+  const [wahl, setWahl] = useState<UmbuchungWahl | null>(null)
+  const gegenstuecke = data?.gegenstuecke ?? []
+  // Vorauswahl: das passende Gegenstück, sonst nur diese Seite
+  const aktiv: UmbuchungWahl = wahl ?? (gegenstuecke[0] ? { art: 'transaktion', txId: gegenstuecke[0].tx_id } : { art: 'keine' })
+  const ab = parseFloat(tx.betrag) < 0
+  const kasseReicht = ab || parseFloat(data?.kassenstand ?? '0') >= parseFloat(tx.betrag)
+  const ist = (w: UmbuchungWahl) => aktiv.art === w.art && (w.art !== 'transaktion' || (aktiv.art === 'transaktion' && aktiv.txId === w.txId))
+  const option = 'flex items-start gap-2 rounded-lg border px-3 py-2 text-sm cursor-pointer'
+  const optionCls = (w: UmbuchungWahl) => `${option} ${ist(w) ? 'border-blue-400 bg-blue-50 dark:bg-blue-950/40' : 'border-slate-200 dark:border-slate-700'}`
+
+  return (
+    <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/40" onClick={e => e.target === e.currentTarget && onClose()}>
+      <div role="dialog" aria-modal="true" aria-labelledby="umbuchung-titel"
+        className="bg-white dark:bg-slate-800 rounded-2xl shadow-2xl w-full max-w-lg px-6 py-5 space-y-4">
+        <div>
+          <h2 id="umbuchung-titel" className="text-base font-semibold text-slate-800 dark:text-slate-100">
+            Umbuchung {ab ? 'von' : 'auf'} diesem Konto: {euroFmt(Math.abs(parseFloat(tx.betrag)))}
+          </h2>
+          <p className="text-sm text-slate-600 dark:text-slate-300 mt-1">
+            Geld zwischen deinen eigenen Konten ist weder Einnahme noch Ausgabe. Beide Seiten werden auf
+            „Geldtransit“ gebucht, damit die Konten im DATEV-Export zum Kontoauszug passen. Wo ist die Gegenseite?
+          </p>
+        </div>
+
+        {isLoading ? (
+          <p className="text-sm text-slate-400">Suche Gegenstück…</p>
+        ) : (
+          <fieldset className="space-y-2">
+            <legend className="sr-only">Gegenseite der Umbuchung</legend>
+            {gegenstuecke.map(g => (
+              <label key={g.tx_id} className={optionCls({ art: 'transaktion', txId: g.tx_id })}>
+                <input type="radio" name="umbuchung" className="mt-0.5"
+                  checked={ist({ art: 'transaktion', txId: g.tx_id })}
+                  onChange={() => setWahl({ art: 'transaktion', txId: g.tx_id })} />
+                <span>
+                  <strong>{g.konto_name}</strong>: {euroFmt(g.betrag)} am {datumFmt(g.datum)}
+                  {(g.partner_name || g.verwendungszweck) && (
+                    <span className="block text-xs text-slate-500 dark:text-slate-400">
+                      {[g.partner_name, g.verwendungszweck].filter(Boolean).join(' / ')}
+                    </span>
+                  )}
+                  <span className="block text-xs text-slate-500 dark:text-slate-400">Beide Seiten werden zusammen gebucht.</span>
+                </span>
+              </label>
+            ))}
+            <label className={`${optionCls({ art: 'kasse' })} ${kasseReicht ? '' : 'opacity-50 cursor-not-allowed'}`}>
+              <input type="radio" name="umbuchung" className="mt-0.5" disabled={!kasseReicht}
+                checked={ist({ art: 'kasse' })} onChange={() => setWahl({ art: 'kasse' })} />
+              <span>
+                {ab ? 'Abhebung in die Kasse' : 'Einzahlung aus der Kasse'}
+                <span className="block text-xs text-slate-500 dark:text-slate-400">
+                  {kasseReicht
+                    ? `Die Gegenseite wird als Bar-${ab ? 'Einnahme' : 'Ausgabe'} im Journal gebucht.`
+                    : `Der Kassenbestand (${euroFmt(data?.kassenstand ?? '0')}) reicht dafür nicht.`}
+                </span>
+              </span>
+            </label>
+            <label className={optionCls({ art: 'keine' })}>
+              <input type="radio" name="umbuchung" className="mt-0.5"
+                checked={ist({ art: 'keine' })} onChange={() => setWahl({ art: 'keine' })} />
+              <span>
+                Nur diese Seite buchen
+                <span className="block text-xs text-slate-500 dark:text-slate-400">
+                  Die Gegenseite buchst du später selbst, z. B. wenn das andere Konto noch nicht importiert ist.
+                  Dort dann ebenfalls „Umbuchung“ wählen.
+                </span>
+              </span>
+            </label>
+          </fieldset>
+        )}
+
+        <div className="flex justify-end gap-2">
+          <button onClick={onClose}
+            className="px-4 py-2 text-sm text-slate-600 dark:text-slate-300 border border-slate-300 dark:border-slate-600 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-700">
+            Abbrechen
+          </button>
+          <button onClick={() => onBuchen(aktiv)} disabled={isLoading || pending}
+            className="px-4 py-2 text-sm bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-40 font-medium">
+            {pending ? 'Buche…' : 'Als Umbuchung buchen'}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+// ---------------------------------------------------------------------------
 // Abgleich-Dialog
 // ---------------------------------------------------------------------------
 
 interface AbgleichDialogProps {
   tx: BankTransaktion
   vorschlaege: BankAbgleichVorschlag[]
-  onZuordnen: (rechnungId: number) => void
+  onZuordnen: (rechnungId: number, restPrivat: boolean) => void
   onOhneRechnung: () => void
   onClose: () => void
   buchePending: boolean
 }
 
 function AbgleichDialog({ tx, vorschlaege, onZuordnen, onOhneRechnung, onClose, buchePending }: AbgleichDialogProps) {
+  // Issue #502: Rest einer Abbuchung über den offenen Betrag hinaus – Guthaben oder privater Anteil.
+  // State hier statt in VorschlagKarte, die bei jedem Rendern neu definiert wird.
+  const [restPrivat, setRestPrivat] = useState<Record<number, boolean>>({})
   const hatScore3 = vorschlaege.some(v => v.score === 3)
   const guteMatches = vorschlaege.filter(v => hatScore3 ? v.score === 3 : v.score >= 2)
   const schwacheMatches = hatScore3 ? [] : vorschlaege.filter(v => v.score === 1)
@@ -654,6 +865,9 @@ function AbgleichDialog({ tx, vorschlaege, onZuordnen, onOhneRechnung, onClose, 
   }
 
   function VorschlagKarte({ v }: { v: BankAbgleichVorschlag }) {
+    const rest = Math.abs(parseFloat(tx.betrag)) - parseFloat(v.restbetrag)
+    const zeigeRestWahl = parseFloat(tx.betrag) < 0 && v.typ === 'eingang' && v.dokument_typ !== 'Gutschrift' && rest > 0.02
+    const privat = restPrivat[v.rechnung_id] ?? false
     return (
       <div className="border border-slate-200 dark:border-slate-600 rounded-xl p-3 space-y-2">
         <div className="flex items-start justify-between gap-2">
@@ -674,8 +888,26 @@ function AbgleichDialog({ tx, vorschlaege, onZuordnen, onOhneRechnung, onClose, 
           <Chip label="Rechnungsnr." aktiv={v.nummer_match} />
           <Chip label="Name" aktiv={v.name_match} />
         </div>
+        {zeigeRestWahl && (
+          <fieldset className="rounded-lg bg-slate-50 dark:bg-slate-700/40 px-3 py-2 space-y-1">
+            <legend className="sr-only">Was ist der Rest von {euroFmt(rest)}?</legend>
+            <p className="text-xs text-slate-600 dark:text-slate-300">
+              Abgebucht wurden {euroFmt(rest)} mehr als offen. Der Rest ist …
+            </p>
+            <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-200">
+              <input type="radio" name={`rest-${v.rechnung_id}`} checked={!privat}
+                onChange={() => setRestPrivat(s => ({ ...s, [v.rechnung_id]: false }))} />
+              Guthaben beim Lieferanten (Überzahlung, kommt zurück)
+            </label>
+            <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-200">
+              <input type="radio" name={`rest-${v.rechnung_id}`} checked={privat}
+                onChange={() => setRestPrivat(s => ({ ...s, [v.rechnung_id]: true }))} />
+              privater Anteil (wird als Privatentnahme gebucht)
+            </label>
+          </fieldset>
+        )}
         <button
-          onClick={() => onZuordnen(v.rechnung_id)}
+          onClick={() => onZuordnen(v.rechnung_id, zeigeRestWahl && privat)}
           disabled={buchePending}
           className="w-full mt-1 px-3 py-1.5 text-xs bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-40 font-medium transition-colors"
         >
@@ -726,6 +958,62 @@ function AbgleichDialog({ tx, vorschlaege, onZuordnen, onOhneRechnung, onClose, 
             className="w-full py-2 text-sm text-slate-600 dark:text-slate-300 border border-slate-300 dark:border-slate-600 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-40 transition-colors"
           >
             Ohne Rechnungsbezug buchen
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Kategorie-Dialog (Issue #546): Eingangsrechnung ohne Kategorie – vor dem Kategorie-Stichtag
+// finalisiert, die Kategorie wird wie im Dialog „Zahlung buchen“ erst beim Bezahlen gewählt
+// ---------------------------------------------------------------------------
+
+function KategorieWahlDialog({ onBuchen, onClose, pending }: {
+  onBuchen: (kategorieId: number) => void
+  onClose: () => void
+  pending: boolean
+}) {
+  const [kategorieId, setKategorieId] = useState('')
+  const { data: kategorien } = useQuery({ queryKey: ['kategorien', 'aktiv'], queryFn: () => getKategorien(true) })
+  const aufwandKat = (kategorien ?? []).filter(k => k.kontenart === 'Aufwand')
+  const anlageKat = (kategorien ?? []).filter(k => k.kontenart === 'Anlage')
+  return (
+    <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/40" onClick={e => e.target === e.currentTarget && onClose()}>
+      <div role="dialog" aria-modal="true" aria-labelledby="kat-wahl-titel"
+        className="bg-white dark:bg-slate-800 rounded-2xl shadow-2xl w-full max-w-md px-6 py-5 space-y-4">
+        <div>
+          <h2 id="kat-wahl-titel" className="text-base font-semibold text-slate-800 dark:text-slate-100">Kategorie wählen</h2>
+          <p className="text-sm text-slate-600 dark:text-slate-300 mt-1">
+            Die Rechnung hat noch keine Kategorie. Wähle aus, worauf die Zahlung gebucht wird –
+            die Kategorie wird auch an der Rechnung gespeichert.
+          </p>
+        </div>
+        <select
+          value={kategorieId}
+          onChange={e => setKategorieId(e.target.value)}
+          aria-label="Kategorie"
+          className="w-full border border-slate-300 dark:border-slate-600 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 dark:bg-slate-700 dark:text-slate-100"
+        >
+          <option value="">— Kategorie wählen —</option>
+          <optgroup label="Betriebsausgaben">
+            {aufwandKat.map(k => <option key={k.id} value={String(k.id)}>{k.name}</option>)}
+          </optgroup>
+          {anlageKat.length > 0 && (
+            <optgroup label="Investitionen">
+              {anlageKat.map(k => <option key={k.id} value={String(k.id)}>{k.name}</option>)}
+            </optgroup>
+          )}
+        </select>
+        <div className="flex justify-end gap-2">
+          <button onClick={onClose}
+            className="px-4 py-2 text-sm text-slate-600 dark:text-slate-300 border border-slate-300 dark:border-slate-600 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-700">
+            Abbrechen
+          </button>
+          <button onClick={() => onBuchen(Number(kategorieId))} disabled={!kategorieId || pending}
+            className="px-4 py-2 text-sm bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-40 font-medium">
+            {pending ? 'Buche…' : 'Buchen'}
           </button>
         </div>
       </div>
@@ -875,6 +1163,9 @@ function Transaktionsliste({ konto }: { konto: Konto }) {
     rechnungId: number; rechnungsnummer: string; partner: string; ueberzahlung: number
   } | null>(null)
   const [toast, setToast] = useState<{ text: string; ok: boolean } | null>(null)
+  const [buchungsHinweis, setBuchungsHinweis] = useState<string | null>(null)  // Issue #497
+  // Issue #546: Eingangsrechnung ohne Kategorie – Buchung mit gewählter Kategorie wiederholen
+  const [kategorieWahl, setKategorieWahl] = useState<{ txId: number; rechnungId: number; restPrivat: boolean } | null>(null)
   const [suche, setSuche] = useState('')
   const [statusFilter, setStatusFilter] = useState<'alle' | 'offen' | 'gebucht' | 'privat' | 'ignoriert'>('alle')
 
@@ -892,7 +1183,10 @@ function Transaktionsliste({ konto }: { konto: Konto }) {
   const [datumBis, _setDatumBis] = useState<string>(() => bankImportFilter.datumBis)
   const setDatumBis = (d: string) => { bankImportFilter.datumBis = d; _setDatumBis(d); setLimit(200) }
 
-  const aktivesJahr = new Date().getFullYear()
+  // Issue #565: Jahr wählbar statt fest das aktuelle Jahr
+  const [jahr, _setJahr] = useState<number>(() => bankImportFilter.jahr)
+  const setJahr = (j: number) => { bankImportFilter.jahr = j; _setJahr(j); setLimit(200) }
+  const aktivesJahr = jahr
   function monatsEnde(monatStr: string): string {
     const [y, m] = monatStr.split('-').map(Number)
     const letzterTag = new Date(y, m, 0).getDate()
@@ -917,12 +1211,19 @@ function Transaktionsliste({ konto }: { konto: Konto }) {
   const autoCleanupRan = useRef(false)
 
   const { data: txListe, isLoading } = useQuery({
-    queryKey: ['bank-transaktionen', konto.id, limit, filterModus, monat, datum, datumVon, datumBis],
+    // jahr gehört in den Schlüssel (Issue #603-Folgemeldung, gleicher Fehler wie im Journal)
+    queryKey: ['bank-transaktionen', konto.id, limit, filterModus, monat, datum, datumVon, datumBis, jahr],
     queryFn: () => getBankTransaktionen(konto.id!, { limit, von: effektivVon, bis: effektivBis }),
     enabled: !!konto.id,
   })
   const txs = txListe?.transaktionen ?? []
   const txsGesamt = txListe?.total ?? 0
+  // Issue #565: Jahresauswahl nur mit Jahren, in denen es Transaktionen gibt
+  const { data: bebuchteJahre } = useQuery({
+    queryKey: ['bank-transaktionen', konto.id, 'jahre'],
+    queryFn: () => getBankTransaktionsJahre(konto.id!),
+    enabled: !!konto.id,
+  })
 
   const anerkenneMut = useMutation({
     mutationFn: (rechnungId: number) => ueberzahlungAnerkennen(rechnungId),
@@ -930,18 +1231,27 @@ function Transaktionsliste({ konto }: { konto: Konto }) {
   })
 
   const bucheMut = useMutation({
-    mutationFn: ({ txId, rechnungId }: { txId: number; rechnungId: number | null }) =>
-      bucheTransaktion(txId, rechnungId),
-    onSuccess: (tx, { rechnungId }) => {
+    mutationFn: ({ txId, rechnungId, restPrivat = false, kategorieId }: {
+      txId: number; rechnungId: number | null; restPrivat?: boolean; kategorieId?: number
+    }) =>
+      bucheTransaktion(txId, rechnungId, undefined, restPrivat, kategorieId),
+    onSuccess: (tx, { rechnungId, restPrivat }) => {
       qc.invalidateQueries({ queryKey: ['bank-transaktionen', konto.id] })
       qc.invalidateQueries({ queryKey: ['ueberzahlungen'] })
       qc.invalidateQueries({ queryKey: ['zm-pruefen'] })
+      qc.invalidateQueries({ queryKey: ['rechnungen'] })
       setAbgleichDialog(null)
       setBuchungTx(null)
+      setKategorieWahl(null)
+      if (tx.hinweis) setBuchungsHinweis(tx.hinweis)  // Issue #497: freie ig. Lieferung ab Stichtag
 
       if (tx.forderung_id) {
         qc.invalidateQueries({ queryKey: ['forderungen'] })
         zeigToast('Lieferantenguthaben angelegt – im Dashboard sichtbar', true)
+        return
+      }
+      if (restPrivat) {
+        zeigToast('Rechnung als bezahlt markiert – privater Anteil als Privatentnahme gebucht', true)
         return
       }
 
@@ -957,7 +1267,13 @@ function Transaktionsliste({ konto }: { konto: Konto }) {
       }
       zeigToast(rechnungId ? 'Rechnung als bezahlt markiert' : 'Buchung erstellt', true)
     },
-    onError: (e: Error) => zeigToast(e.message || 'Fehler beim Buchen.', false),
+    onError: (e: Error, { txId, rechnungId, restPrivat = false }) => {
+      if (e.message === 'keine_kategorie' && rechnungId) {
+        setKategorieWahl({ txId, rechnungId, restPrivat })
+        return
+      }
+      zeigToast(e.message === 'keine_kategorie' ? 'Bitte eine Kategorie für die Buchung wählen.' : (e.message || 'Fehler beim Buchen.'), false)
+    },
   })
 
   const bereinigeMut = useMutation({
@@ -991,6 +1307,21 @@ function Transaktionsliste({ konto }: { konto: Konto }) {
       qc.invalidateQueries({ queryKey: ['bank-transaktionen', konto.id] })
     },
     onError: (e: Error) => zeigToast(e.message || 'Fehler beim Klassifizieren.', false),
+  })
+
+  const [umbuchungTx, setUmbuchungTx] = useState<BankTransaktion | null>(null)
+  const umbuchungMut = useMutation({
+    mutationFn: ({ tx, wahl }: { tx: BankTransaktion; wahl: UmbuchungWahl }) =>
+      bucheUmbuchung(tx.id, wahl.art, wahl.art === 'transaktion' ? wahl.txId : undefined),
+    onSuccess: (_, { wahl }) => {
+      // Gegenstück kann auf einem anderen Konto liegen → alle Kontolisten neu laden
+      qc.invalidateQueries({ queryKey: ['bank-transaktionen'] })
+      qc.invalidateQueries({ queryKey: ['journal'] })
+      qc.invalidateQueries({ queryKey: ['kassenstand'] })
+      setUmbuchungTx(null)
+      zeigToast(wahl.art === 'keine' ? 'Umbuchung gebucht (nur diese Seite)' : 'Umbuchung mit Gegenseite gebucht', true)
+    },
+    onError: (e: Error) => zeigToast(e.message || 'Fehler beim Buchen der Umbuchung.', false),
   })
 
   const abgleichMut = useMutation({
@@ -1046,9 +1377,11 @@ function Transaktionsliste({ konto }: { konto: Konto }) {
     if (statusFilter === 'ignoriert' && !tx.ignoriert) return false
     if (suche) {
       const s = suche.toLowerCase()
+      // Issue #565: auch nach Betrag suchen (119 / 119,00 / -119,00)
       if (!((tx.partner_name ?? '').toLowerCase().includes(s) ||
             (tx.verwendungszweck ?? '').toLowerCase().includes(s) ||
-            (tx.buchungstext ?? '').toLowerCase().includes(s))) return false
+            (tx.buchungstext ?? '').toLowerCase().includes(s) ||
+            betragPasst(s, tx.betrag))) return false
     }
     return true
   })
@@ -1059,7 +1392,7 @@ function Transaktionsliste({ konto }: { konto: Konto }) {
         <div className="flex items-center gap-3 flex-wrap">
           <input
             type="search"
-            placeholder="Partner, Verwendungszweck…"
+            placeholder="Partner, Verwendungszweck, Betrag…"
             value={suche}
             onChange={e => setSuche(e.target.value)}
             className="flex-1 min-w-[180px] text-sm px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-600 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 placeholder:text-slate-400"
@@ -1080,6 +1413,16 @@ function Transaktionsliste({ konto }: { konto: Konto }) {
               </button>
             ))}
           </div>
+          {filterModus === 'jahr' && (
+            <select
+              value={jahr}
+              onChange={e => setJahr(Number(e.target.value))}
+              aria-label="Jahr"
+              className="text-sm px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-600 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200"
+            >
+              {jahresAuswahl(bebuchteJahre, jahr).map(j => <option key={j} value={j}>{j}</option>)}
+            </select>
+          )}
           {filterModus === 'monat' && (
             <input
               type="month"
@@ -1250,8 +1593,9 @@ function Transaktionsliste({ konto }: { konto: Konto }) {
                   <KlassifizierungBadge tx={tx} />
                   <KlassifizierungAktionen
                     tx={tx}
-                    pending={klassifiziereMut.isPending}
+                    pending={klassifiziereMut.isPending || umbuchungMut.isPending}
                     onSetzen={(t, patch) => klassifiziereMut.mutate({ tx: t, patch })}
+                    onUmbuchung={setUmbuchungTx}
                   />
                 </td>
                 <td className="px-4 py-2.5">
@@ -1269,9 +1613,26 @@ function Transaktionsliste({ konto }: { konto: Konto }) {
           tx={abgleichDialog.tx}
           vorschlaege={abgleichDialog.vorschlaege}
           buchePending={bucheMut.isPending}
-          onZuordnen={rechnungId => bucheMut.mutate({ txId: abgleichDialog.tx.id, rechnungId })}
+          onZuordnen={(rechnungId, restPrivat) => bucheMut.mutate({ txId: abgleichDialog.tx.id, rechnungId, restPrivat })}
           onOhneRechnung={() => { setAbgleichDialog(null); proceedOhneAbgleich(abgleichDialog.tx) }}
           onClose={() => setAbgleichDialog(null)}
+        />
+      )}
+
+      {umbuchungTx && (
+        <UmbuchungDialog
+          tx={umbuchungTx}
+          pending={umbuchungMut.isPending}
+          onBuchen={wahl => umbuchungMut.mutate({ tx: umbuchungTx, wahl })}
+          onClose={() => setUmbuchungTx(null)}
+        />
+      )}
+
+      {kategorieWahl && (
+        <KategorieWahlDialog
+          pending={bucheMut.isPending}
+          onBuchen={kategorieId => bucheMut.mutate({ ...kategorieWahl, kategorieId })}
+          onClose={() => setKategorieWahl(null)}
         />
       )}
 
@@ -1295,9 +1656,10 @@ function Transaktionsliste({ konto }: { konto: Konto }) {
             kategorie_id: buchungTx.kategorie_id ? String(buchungTx.kategorie_id) : '',
           }}
           onClose={() => setBuchungTx(null)}
-          onSuccess={(journalId) => {
+          onSuccess={(journalId, hinweis) => {
             const tx = buchungTx
             setBuchungTx(null)
+            if (hinweis) setBuchungsHinweis(hinweis)  // Issue #497
             qc.invalidateQueries({ queryKey: ['bank-transaktionen', konto.id] })
             zeigToast('Buchung erstellt', true)
             if (tx && journalId) {
@@ -1307,6 +1669,10 @@ function Transaktionsliste({ konto }: { konto: Konto }) {
             }
           }}
         />
+      )}
+
+      {buchungsHinweis && (
+        <BuchungsHinweisDialog text={buchungsHinweis} onClose={() => setBuchungsHinweis(null)} />
       )}
     </>
   )
